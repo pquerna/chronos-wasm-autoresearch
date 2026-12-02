@@ -15,7 +15,31 @@ from safetensors import safe_open
 from fetch import LOCK, MODEL, ROOT, sha256, verify
 
 
-def pack(dst, t, ff_bits):
+def cosine_pairs(wi, rms_gain):
+    """Match FF rows using checkpoint weights only; never remove a row."""
+    directions = wi * rms_gain
+    norm = np.linalg.norm(directions, axis=1, keepdims=True)
+    directions /= np.where(norm > 0, norm, 1)
+    similarity = directions @ directions.T
+    np.fill_diagonal(similarity, -np.inf)
+    # First serve rows with a strong neighbor, then greedily take the best
+    # remaining partner. Stable order and argmax give deterministic ties.
+    order = np.argsort(-similarity.max(axis=1), kind='stable')
+    available = np.ones(wi.shape[0], dtype=bool)
+    assert len(available) % 2 == 0
+    pairs = []
+    for a in order:
+        if not available[a]:
+            continue
+        available[a] = False
+        partners = np.flatnonzero(available)
+        b = partners[np.argmax(similarity[a, partners])]
+        available[b] = False
+        pairs.extend((a, b))
+    return pairs
+
+
+def pack(dst, t, ff_bits, ff_pairing):
     def tensor(name):
         return t.get_tensor(name)
 
@@ -69,9 +93,17 @@ def pack(dst, t, ff_bits):
         balanced = np.sqrt(singular[:rank])
         encode_matrix((balanced[:, None] * vt[:rank]).astype(np.float32), 8)
         encode_matrix((u[:, :rank] * balanced[None, :]).astype(np.float32), 8)
-        vector(f'{block}.2.layer_norm.weight')
-        matrix(f'{block}.2.mlp.wi.weight', ff_bits)
-        encode_matrix(tensor(f'{block}.2.mlp.wo.weight'), 8, sparse=True)
+        rms_name = f'{block}.2.layer_norm.weight'
+        vector(rms_name)
+        wi = tensor(f'{block}.2.mlp.wi.weight')
+        wo = tensor(f'{block}.2.mlp.wo.weight')
+        if ff_pairing == 'cosine':
+            pairs = cosine_pairs(wi, tensor(rms_name))
+            # Apply the same permutation on either side of ReLU. All
+            # quantized products and per-row scales are retained.
+            wi, wo = wi[pairs], wo[:, pairs]
+        encode_matrix(wi, ff_bits)
+        encode_matrix(wo, 8, sparse=True)
     vector('encoder.final_layer_norm.weight')
     rows = [16 * q + t for q in (2, 10, 18) for t in range(16)]
     embedding('output_patch_embedding', rows)
@@ -80,6 +112,7 @@ def pack(dst, t, ff_bits):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ff-bits', type=int, choices=[4, 8], default=8)
+    parser.add_argument('--ff-pairing', choices=['cosine', 'adjacent'], default='cosine')
     args = parser.parse_args()
     verify()
     out = ROOT / '.cache/artifacts/chronos-2'
@@ -88,7 +121,7 @@ def main():
         tmp = dst.name
         try:
             with safe_open(MODEL / 'model.safetensors', framework='numpy') as t:
-                pack(dst, t, args.ff_bits)
+                pack(dst, t, args.ff_bits, args.ff_pairing)
             dst.close()
             digest = sha256(out / tmp)
             name = f'{digest}.bin'
@@ -98,7 +131,8 @@ def main():
             if os.path.exists(tmp):
                 os.unlink(tmp)
     metadata = {'key': f'chronos-2/{name}', 'sha256': digest, 'size': file.stat().st_size,
-                'checkpoint': LOCK['revision'], 'format': 'C2EDGE26', 'ffBits': args.ff_bits}
+                'checkpoint': LOCK['revision'], 'format': 'C2EDGE26', 'ffBits': args.ff_bits,
+                'ffPairing': args.ff_pairing}
     generated = ROOT / 'worker/generated'
     generated.mkdir(parents=True, exist_ok=True)
     (generated / 'artifact.json').write_text(json.dumps(metadata, indent=2) + '\n')
