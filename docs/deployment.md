@@ -11,7 +11,7 @@ WRANGLER_SEND_METRICS=false npm exec --yes --package=wrangler@4.170.0 -- \
   wrangler deploy --dry-run --outdir .cache/deploy
 ```
 
-The first qualified candidate produced a 64.74 KiB upload bundle (24.40 KiB gzip), excluding the separately distributed weights. The dry run needs no Cloudflare credentials and is not a deployment.
+The current qualified candidate produced a 68.01 KiB upload bundle (25.74 KiB gzip), excluding the separately distributed weights. The dry run needs no Cloudflare credentials and is not a deployment.
 
 ## Future production validation (RFC Phase F)
 
