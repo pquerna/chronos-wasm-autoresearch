@@ -1,0 +1,100 @@
+{
+  "scope": "Local workerd only; frozen C2EDGE26 candidate qualified against C2EDGE05. Not Cloudflare deployment validation.",
+  "decision": "Qualified locally, not promoted to origin/main in this iteration.",
+  "paired": [
+    {
+      "incumbent": {
+        "implementation": "4e3d106",
+        "receipt": "20261202T165158-a78946a2",
+        "receipt_sha256": "9c57226fa46cc1f97b37cb2b88822beb4b91a828ee6d362d727baaa9d7ed98d8",
+        "artifact": "69489ba51a5cd2f1ca40179666f195063ad69712fc685f6872a1a8e7c9cac4ac",
+        "wasm": "f3b9313de1de52532dd9d130551b0ebaf6852bb85b9dccd3755ddb853a780990",
+        "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+        "cpu": 8,
+        "workerd": "workerd 2026-12-01",
+        "quality_passed": true,
+        "quality_cases": 61,
+        "weighted_forecast_cpu_ms": 27.856405544444446,
+        "warm_wall_p95_ms": 69.570908,
+        "engineered_peak_bytes": 101646336,
+        "first_request_wall_ms": 267.070025
+      },
+      "candidate": {
+        "implementation": "df86127",
+        "receipt": "20261202T165208-3b8d6883",
+        "receipt_sha256": "a0aa429929c9978cff3f45f95cdbe30b2cee8b6dbb44fa82209d1601f207e9e5",
+        "artifact": "da76fe8c126acb0424907ad5aecc50941f1b47d00eec72b79a592086a43bebdd",
+        "wasm": "1f0b9577e1996b63f2d00b8e6bbff6bdd2eb365b08f9e28665df5a3988380b61",
+        "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+        "cpu": 8,
+        "workerd": "workerd 2026-12-01",
+        "quality_passed": true,
+        "quality_cases": 61,
+        "weighted_forecast_cpu_ms": 26.131969422222223,
+        "warm_wall_p95_ms": 61.115376,
+        "engineered_peak_bytes": 101646336,
+        "first_request_wall_ms": 177.127738
+      }
+    },
+    {
+      "incumbent": {
+        "implementation": "4e3d106",
+        "receipt": "20261202T165219-30180686",
+        "receipt_sha256": "77412e27705cd207fd3c9a1bd509b41f144588e6b4d4a290c6168e0bca8a275f",
+        "artifact": "69489ba51a5cd2f1ca40179666f195063ad69712fc685f6872a1a8e7c9cac4ac",
+        "wasm": "f3b9313de1de52532dd9d130551b0ebaf6852bb85b9dccd3755ddb853a780990",
+        "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+        "cpu": 8,
+        "workerd": "workerd 2026-12-01",
+        "quality_passed": true,
+        "quality_cases": 61,
+        "weighted_forecast_cpu_ms": 27.90430541111111,
+        "warm_wall_p95_ms": 69.668015,
+        "engineered_peak_bytes": 101646336,
+        "first_request_wall_ms": 196.787928
+      },
+      "candidate": {
+        "implementation": "df86127",
+        "receipt": "20261202T165230-c099d054",
+        "receipt_sha256": "ce065de679d76ee2feb60b5eec1e72fc3bc612dda58a044ba45b667a664711d5",
+        "artifact": "da76fe8c126acb0424907ad5aecc50941f1b47d00eec72b79a592086a43bebdd",
+        "wasm": "1f0b9577e1996b63f2d00b8e6bbff6bdd2eb365b08f9e28665df5a3988380b61",
+        "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+        "cpu": 8,
+        "workerd": "workerd 2026-12-01",
+        "quality_passed": true,
+        "quality_cases": 61,
+        "weighted_forecast_cpu_ms": 26.111244955555556,
+        "warm_wall_p95_ms": 60.747297,
+        "engineered_peak_bytes": 101646336,
+        "first_request_wall_ms": 176.933144
+      }
+    }
+  ],
+  "validation": {
+    "receipt": "20261202T165240-97b59740",
+    "receipt_sha256": "cd536ebc6fa3c5b649e21505f39771ce0f846dbf130589833d432886c582dc22",
+    "reference_sha256": "554fb178cd635bef69b52394a52f97f7d1dc08f461a77be7b5c71cfc466f3eee",
+    "passed": true,
+    "cases": 109,
+    "aggregate_relative_degradation": {
+      "wql": 0.0026004247205034022,
+      "mase": 0.006442919532808789
+    },
+    "additional_interval_coverage_error": -0.0022401433691756623,
+    "failures": []
+  },
+  "gift_eval_transfer": {
+    "receipt": "20261202T165243737524-gift",
+    "receipt_sha256": "cf6fd61109f25450b5e0222f6e176200749318083afc6f7e9b3766b9fa00a8ed",
+    "reference_sha256": "2c3d6fb03dfe6f165d3bc7a8a849d87cd6353a5dd6bed85ce4eb6f9798dbc15a",
+    "passed": true,
+    "cases": 64,
+    "aggregate_relative_degradation": {
+      "wql": 0.0008228511609701669,
+      "mase": 0.008043757765663913
+    },
+    "additional_interval_coverage_error": 0.009615384615384581,
+    "failures": []
+  }
+}
