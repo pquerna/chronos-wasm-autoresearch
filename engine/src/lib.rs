@@ -95,15 +95,28 @@ impl Layer {
         })
     }
 
-    fn run(&self, w: &[u8], state: &mut [f32], n: usize, rope: &[(f32, f32)], s: &mut Scratch) {
-        let x = &mut s.norm[..n * D];
+    fn run(
+        &self,
+        w: &[u8],
+        state: &mut [f32],
+        first_query: usize,
+        rope: &[(f32, f32)],
+        s: &mut Scratch,
+    ) {
+        let keys = state.len() / D;
+        let start = first_query * D;
+        let n = keys - first_query;
+        let x = &mut s.norm[..keys * D];
         norm(state, &self.time_norm, x);
-        self.q.mul(w, x, n, &mut s.q, &mut s.quant);
-        self.k.mul(w, x, n, &mut s.k, &mut s.quant);
-        self.v.mul(w, x, n, &mut s.v, &mut s.quant);
-        rotate(&mut s.q[..n * D], rope);
-        rotate(&mut s.k[..n * D], rope);
-        attend(&s.q, &s.k, &s.v, n, x);
+        self.q.mul(w, &x[start..], n, &mut s.q, &mut s.quant);
+        self.k.mul(w, x, keys, &mut s.k, &mut s.quant);
+        self.v.mul(w, x, keys, &mut s.v, &mut s.quant);
+        let queries = &mut s.q[..n * D];
+        rotate(queries, &rope[first_query * (HEAD / 2)..]);
+        rotate(&mut s.k[..keys * D], rope);
+        let x = &mut x[start..];
+        let state = &mut state[start..];
+        attend(queries, &s.k, &s.v, keys, x);
         let tmp = &mut s.temp[..n * D];
         self.time_out.mul(w, x, n, tmp, &mut s.quant);
         add(state, tmp);
@@ -233,8 +246,13 @@ impl Model {
             .run(w, &patches, n - 1, &mut state[..(n - 1) * D], s);
         state.copy_within(c * D..(n - 1) * D, (c + 1) * D);
         state[c * D..(c + 1) * D].copy_from_slice(&self.reg);
-        for layer in &self.layers {
-            layer.run(w, &mut state, n, &self.rope, s);
+        for (i, layer) in self.layers.iter().enumerate() {
+            // The last block's context and REG states are read as time
+            // attention keys/values, but the forecast head reads only
+            // future states. All operations after time attention are local
+            // to a token in the singleton-series contract.
+            let first_query = if i + 1 == self.layers.len() { c + 1 } else { 0 };
+            layer.run(w, &mut state, first_query, &self.rope, s);
         }
         let mut future = [0.0; MAX_HORIZON / PATCH * D];
         norm(&state[(c + 1) * D..], &self.final_norm, &mut future);
@@ -285,7 +303,7 @@ fn rotate(x: &mut [f32], rope: &[(f32, f32)]) {
 
 fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, x: &mut [f32]) {
     let mut scores = [0.0f32; MAX_TOKENS];
-    for (qr, out) in q.chunks_exact(D).zip(x.chunks_exact_mut(D)).take(n) {
+    for (qr, out) in q.chunks_exact(D).zip(x.chunks_exact_mut(D)) {
         for (head, (query, result)) in qr
             .chunks_exact(HEAD)
             .zip(out.chunks_exact_mut(HEAD))
