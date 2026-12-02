@@ -9,6 +9,7 @@ const D: usize = 768;
 const FF: usize = 3072;
 const PATCH: usize = 16;
 const HEAD: usize = 64;
+const GROUP_RANK: usize = 192;
 const MAX_CONTEXT: usize = 512;
 const MAX_HORIZON: usize = 64;
 const MAX_TOKENS: usize = MAX_CONTEXT / PATCH + 1 + MAX_HORIZON / PATCH;
@@ -71,7 +72,8 @@ struct Layer {
     v: Matrix,
     time_out: Matrix,
     group_norm: Vec<f32>,
-    group_projection: Matrix,
+    group_reduce: Matrix,
+    group_expand: Matrix,
     ff_norm: Vec<f32>,
     wi: Matrix,
     wo: Matrix,
@@ -86,7 +88,8 @@ impl Layer {
             v: Matrix::read(r, D, D)?,
             time_out: Matrix::read(r, D, D)?,
             group_norm: r.vector(D)?,
-            group_projection: Matrix::read(r, D, D)?,
+            group_reduce: Matrix::read(r, D, GROUP_RANK)?,
+            group_expand: Matrix::read(r, GROUP_RANK, D)?,
             ff_norm: r.vector(D)?,
             wi: Matrix::read(r, D, FF)?,
             wo: Matrix::read(r, FF, D)?,
@@ -121,10 +124,12 @@ impl Layer {
         add(state, tmp);
 
         // A fully observed singleton group has one valid key at each time.
-        // softmax([dot(q,k)]) = [1], so with no bias or activation
-        // between projections this becomes a single (O × V) matrix.
+        // softmax([dot(q,k)]) = [1]. Approximate the fused O × V matrix
+        // with its two rank-GROUP_RANK factors from offline SVD.
         norm(state, &self.group_norm, x);
-        self.group_projection.mul(w, x, n, tmp, &mut s.quant);
+        let reduced = &mut s.v[..n * GROUP_RANK];
+        self.group_reduce.mul(w, x, n, reduced, &mut s.quant);
+        self.group_expand.mul(w, reduced, n, tmp, &mut s.quant);
         add(state, tmp);
 
         norm(state, &self.ff_norm, x);
@@ -172,7 +177,7 @@ struct Model {
 impl Model {
     fn parse(w: &[u8]) -> Option<Self> {
         let mut r = Reader { bytes: w, pos: 0 };
-        if r.take(8)? != b"C2EDGE04" {
+        if r.take(8)? != b"C2EDGE05" {
             return None;
         }
         let input = Residual::read(&mut r, PATCH * 3, D)?;

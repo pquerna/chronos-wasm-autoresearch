@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic C2EDGE04 exporter for the pinned checkpoint; no calibration data."""
+"""Deterministic C2EDGE05 exporter for the pinned checkpoint; no calibration data."""
 import argparse
 import json
 import os
@@ -55,7 +55,7 @@ def pack(dst, t, ff_bits):
             matrix(f'{prefix}.{layer}.weight', rows=select)
             vector(f'{prefix}.{layer}.bias', rows=select)
 
-    dst.write(b'C2EDGE04')
+    dst.write(b'C2EDGE05')
     embedding('input_patch_embedding')
     vector('shared.weight', 1)
     for i in range(12):
@@ -67,7 +67,11 @@ def pack(dst, t, ff_bits):
         group_attn = f'{block}.1.self_attention'
         o = tensor(f'{group_attn}.o.weight').astype(np.float64)
         v = tensor(f'{group_attn}.v.weight').astype(np.float64)
-        encode_matrix((o @ v).astype(np.float32), 8)
+        u, singular, vt = np.linalg.svd(o @ v, full_matrices=False)
+        rank = 192
+        balanced = np.sqrt(singular[:rank])
+        encode_matrix((balanced[:, None] * vt[:rank]).astype(np.float32), 8)
+        encode_matrix((u[:, :rank] * balanced[None, :]).astype(np.float32), 8)
         vector(f'{block}.2.layer_norm.weight')
         for p in ('wi', 'wo'):
             matrix(f'{block}.2.mlp.{p}.weight', ff_bits)
@@ -97,7 +101,7 @@ def main():
             if os.path.exists(tmp):
                 os.unlink(tmp)
     metadata = {'key': f'chronos-2/{name}', 'sha256': digest, 'size': file.stat().st_size,
-                'checkpoint': LOCK['revision'], 'format': 'C2EDGE04', 'ffBits': args.ff_bits}
+                'checkpoint': LOCK['revision'], 'format': 'C2EDGE05', 'ffBits': args.ff_bits}
     generated = ROOT / 'worker/generated'
     generated.mkdir(parents=True, exist_ok=True)
     (generated / 'artifact.json').write_text(json.dumps(metadata, indent=2) + '\n')
