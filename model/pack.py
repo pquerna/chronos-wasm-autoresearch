@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic C2EDGE03 exporter for the pinned checkpoint; no calibration data."""
+"""Deterministic C2EDGE04 exporter for the pinned checkpoint; no calibration data."""
 import argparse
 import json
 import os
@@ -16,7 +16,7 @@ from fetch import LOCK, MODEL, ROOT, sha256, verify
 
 
 def pack(dst, t, ff_bits):
-    group = 768
+    group = 3072
 
     def tensor(name):
         return t.get_tensor(name)
@@ -55,7 +55,7 @@ def pack(dst, t, ff_bits):
             matrix(f'{prefix}.{layer}.weight', rows=select)
             vector(f'{prefix}.{layer}.bias', rows=select)
 
-    dst.write(b'C2EDGE03')
+    dst.write(b'C2EDGE04')
     embedding('input_patch_embedding')
     vector('shared.weight', 1)
     for i in range(12):
@@ -97,7 +97,7 @@ def main():
             if os.path.exists(tmp):
                 os.unlink(tmp)
     metadata = {'key': f'chronos-2/{name}', 'sha256': digest, 'size': file.stat().st_size,
-                'checkpoint': LOCK['revision'], 'format': 'C2EDGE03', 'ffBits': args.ff_bits}
+                'checkpoint': LOCK['revision'], 'format': 'C2EDGE04', 'ffBits': args.ff_bits}
     generated = ROOT / 'worker/generated'
     generated.mkdir(parents=True, exist_ok=True)
     (generated / 'artifact.json').write_text(json.dumps(metadata, indent=2) + '\n')
