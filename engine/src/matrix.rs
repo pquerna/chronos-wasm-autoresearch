@@ -72,34 +72,51 @@ impl Matrix {
         let weights = &weights[self.start..self.start + self.output * stride];
         let y = &mut y[..n * self.output];
         for token in (0..n).step_by(4) {
-            let count = (n - token).min(4);
-            for (row, bytes) in weights.chunks_exact(stride).enumerate() {
-                let mut sums = [0.0; 4];
-                let mut cursor = 0;
-                for group in (0..padded).step_by(GROUP) {
-                    let width = (padded - group).min(GROUP);
-                    let scale = f32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
-                    cursor += 4;
-                    let block = &bytes[cursor..cursor + width * BITS / 8];
-                    cursor += block.len();
-                    // SAFETY: the input buffer is zero-padded to 32 lanes and has
-                    // four addressable rows, including the tail tile. The weight
-                    // block has exactly width * BITS / 8 bytes. All loads are unaligned.
-                    let dots = unsafe {
-                        dot_tile::<BITS>(
-                            block.as_ptr(),
-                            x.values.as_ptr().add(token * padded + group),
-                            padded,
-                            width,
-                        )
-                    };
-                    for k in 0..count {
-                        sums[k] += dots[k] as f32 * scale;
-                    }
+            let out = &mut y[token * self.output..];
+            match n - token {
+                1 => self.tile::<BITS, 1>(weights, stride, padded, token, out, x),
+                2 => self.tile::<BITS, 2>(weights, stride, padded, token, out, x),
+                3 => self.tile::<BITS, 3>(weights, stride, padded, token, out, x),
+                _ => self.tile::<BITS, 4>(weights, stride, padded, token, out, x),
+            }
+        }
+    }
+
+    fn tile<const BITS: usize, const TOKENS: usize>(
+        &self,
+        weights: &[u8],
+        stride: usize,
+        padded: usize,
+        token: usize,
+        y: &mut [f32],
+        x: &Quantized,
+    ) {
+        for (row, bytes) in weights.chunks_exact(stride).enumerate() {
+            let mut sums = [0.0; TOKENS];
+            let mut cursor = 0;
+            for group in (0..padded).step_by(GROUP) {
+                let width = (padded - group).min(GROUP);
+                let scale = f32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+                cursor += 4;
+                let block = &bytes[cursor..cursor + width * BITS / 8];
+                cursor += block.len();
+                // SAFETY: the input buffer has TOKENS valid rows from token,
+                // zero-padded to 32 lanes; block has width * BITS / 8 bytes.
+                // All loads are unaligned.
+                let dots = unsafe {
+                    dot_tile::<BITS, TOKENS>(
+                        block.as_ptr(),
+                        x.values.as_ptr().add(token * padded + group),
+                        padded,
+                        width,
+                    )
+                };
+                for k in 0..TOKENS {
+                    sums[k] += dots[k] as f32 * scale;
                 }
-                for k in 0..count {
-                    y[(token + k) * self.output + row] = sums[k] * x.scales[token + k];
-                }
+            }
+            for k in 0..TOKENS {
+                y[k * self.output + row] = sums[k] * x.scales[token + k];
             }
         }
     }
@@ -115,7 +132,7 @@ impl Quantized {
     fn prepare(&mut self, x: &[f32], width: usize) {
         let padded = width.next_multiple_of(32);
         let tokens = x.len() / width;
-        self.values.resize(tokens.next_multiple_of(4) * padded, 0);
+        self.values.resize(tokens * padded, 0);
         self.scales.resize(tokens, 0.0);
         for ((row, dst), scale) in x
             .chunks_exact(width)
@@ -131,19 +148,18 @@ impl Quantized {
             }
             dst[width..].fill(0);
         }
-        self.values[tokens * padded..].fill(0);
     }
 }
 
 #[inline(always)]
-unsafe fn dot_tile<const BITS: usize>(
+unsafe fn dot_tile<const BITS: usize, const TOKENS: usize>(
     weights: *const u8,
     x: *const i16,
     stride: usize,
     width: usize,
-) -> [i32; 4] {
+) -> [i32; TOKENS] {
     unsafe {
-        let mut acc = [i32x4_splat(0); 4];
+        let mut acc = [i32x4_splat(0); TOKENS];
         for offset in (0..width).step_by(32) {
             let a = v128_load(weights.add(offset * BITS / 8).cast());
             let (a, b) = if BITS == 8 {
@@ -158,13 +174,13 @@ unsafe fn dot_tile<const BITS: usize>(
             let w1 = i16x8_extend_high_i8x16(a);
             let w2 = i16x8_extend_low_i8x16(b);
             let w3 = i16x8_extend_high_i8x16(b);
-            for k in 0..4 {
+            for (k, acc) in acc.iter_mut().enumerate() {
                 let p = x.add(k * stride + offset);
                 let d0 = i32x4_dot_i16x8(w0, v128_load(p.cast()));
                 let d1 = i32x4_dot_i16x8(w1, v128_load(p.add(8).cast()));
                 let d2 = i32x4_dot_i16x8(w2, v128_load(p.add(16).cast()));
                 let d3 = i32x4_dot_i16x8(w3, v128_load(p.add(24).cast()));
-                acc[k] = i32x4_add(acc[k], i32x4_add(i32x4_add(d0, d1), i32x4_add(d2, d3)));
+                *acc = i32x4_add(*acc, i32x4_add(i32x4_add(d0, d1), i32x4_add(d2, d3)));
             }
         }
         acc.map(|v| {
