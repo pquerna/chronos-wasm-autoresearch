@@ -157,16 +157,48 @@ impl Quantized {
             .zip(self.values.chunks_exact_mut(padded))
             .zip(&mut self.scales)
         {
-            let max = row.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
-            *scale = max / 4095.0;
-            // Using division only for the reciprocal keeps conversion cheap.
-            let mul = if *scale > 0.0 { scale.recip() } else { 0.0 };
-            for (a, b) in dst.iter_mut().zip(row) {
-                *a = (*b * mul).round() as i16;
-            }
+            *scale = quantize_row(row, &mut dst[..width]);
             dst[width..].fill(0);
         }
     }
+}
+
+fn quantize_row(row: &[f32], dst: &mut [i16]) -> f32 {
+    assert_eq!(row.len(), dst.len());
+    assert_eq!(row.len() % 16, 0);
+    let mut maxima = [f32x4_splat(0.0); 4];
+    for offset in (0..row.len()).step_by(16) {
+        for (i, max) in maxima.iter_mut().enumerate() {
+            // SAFETY: all four lanes are in the current 16-element block.
+            let value = unsafe { v128_load(row.as_ptr().add(offset + i * 4).cast()) };
+            *max = f32x4_max(*max, f32x4_abs(value));
+        }
+    }
+    let v = f32x4_max(
+        f32x4_max(maxima[0], maxima[1]),
+        f32x4_max(maxima[2], maxima[3]),
+    );
+    let max = f32x4_extract_lane::<0>(v)
+        .max(f32x4_extract_lane::<1>(v))
+        .max(f32x4_extract_lane::<2>(v))
+        .max(f32x4_extract_lane::<3>(v));
+    let scale = max / 4095.0;
+    let mul = f32x4_splat(if scale > 0.0 { scale.recip() } else { 0.0 });
+    for offset in (0..row.len()).step_by(8) {
+        // SAFETY: each iteration reads and writes exactly eight elements.
+        unsafe {
+            let base = row.as_ptr().add(offset);
+            let a = v128_load(base.cast());
+            let b = v128_load(base.add(4).cast());
+            let a = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(a, mul)));
+            let b = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(b, mul)));
+            v128_store(
+                dst.as_mut_ptr().add(offset).cast(),
+                i16x8_narrow_i32x4(a, b),
+            );
+        }
+    }
+    scale
 }
 
 #[inline(always)]
