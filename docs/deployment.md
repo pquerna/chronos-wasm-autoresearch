@@ -11,7 +11,7 @@ WRANGLER_SEND_METRICS=false npm exec --yes --package=wrangler@4.170.0 -- \
   wrangler deploy --dry-run --outdir .cache/deploy
 ```
 
-The current qualified candidate produced a 90.85 KiB upload bundle (30.55 KiB gzip), excluding the separately distributed weights. In a separate `wrangler dev --local` smoke test with a local R2 object, three simultaneous cold forecasts and three repeated warm forecasts succeeded. Repeat that check with `./scripts/r2-smoke.sh` after bootstrap. Neither check used Cloudflare credentials or deployed the Worker.
+The qualified cosine-paired C2EDGE26 release produced a 78.00 KiB upload bundle (26.74 KiB gzip), excluding the separately distributed weights. In a separate `wrangler dev --local` smoke test with a local R2 object, three simultaneous cold forecasts and three repeated warm forecasts succeeded. Repeat that check with `./scripts/r2-smoke.sh` after bootstrap. Neither check used Cloudflare credentials or deployed the Worker.
 
 ## Future production validation (RFC Phase F)
 

@@ -12,4 +12,4 @@ After the standard bootstrap, run:
 .cache/venv/bin/python campaigns/gift.py --cpu 8   # local quality only; no speed score
 ```
 
-The released C2EDGE05 artifact (`69489ba51a5cd2f1ca40179666f195063ad69712fc685f6872a1a8e7c9cac4ac`) passed all 64 cases with aggregate WQL +0.082%, MASE +0.804%, and +0.962 percentage points additional p10–p90 coverage error. These values apply only to this subset. Keep the public campaign separate from tuning, and reserve the final held-out check for independently managed data unavailable to the research agent.
+The released cosine-paired C2EDGE26 artifact (`9dd4357185ec8cf3c627985428d272ef6c9db7b62e216ad8e7e0fc8ac1176fc9`) passed all 64 cases with aggregate WQL +0.082%, MASE +0.804%, and +0.962 percentage points additional p10–p90 coverage error. These values apply only to this subset. Keep the public campaign separate from tuning, and reserve the final held-out check for independently managed data unavailable to the research agent.

@@ -14,7 +14,13 @@
 - Cold numbers include just-in-time model loading, SHA-256 verification and the first forecast after liveness. Liveness excludes process launch from the cold-request figure. Initialization-only CPU, isolated kernel time, deployed startup CPU, and actual isolate memory are **not measured**. The concurrency check sends three valid cold requests to a fresh process and compares their forecasts with the sequential results.
 - The engineered memory proxy is measured WASM linear high-water pages plus a 4 MiB allowance for non-linear costs; it gates local iteration at <110 MiB. Linux RSS, anonymous/file-backed pages and process peak are recorded separately. V8, runtime, disk streaming and allocator overhead can be substantially larger than the allowance locally; the proxy is not a limit on total process or isolate memory.
 
-## Current qualified candidate
+## Current qualified release
+
+C2EDGE26 uses prepacked sparse feed-forward weights and pairs neurons by the cosine similarity of their RMSNorm-weighted expansion rows. Two paired local runs measured **24.89–24.97 ms** warm CPU versus **25.93–25.99 ms** for adjacent-pair C2EDGE26. The adjacent-pair build independently improved warm CPU versus C2EDGE05. Both sparse layouts preserve quantized products, and they produced identical quality receipts across 61 development, 109 disjoint validation, and 64 GIFT-Eval transfer cases. Estimated memory was **97.00 MiB** on validation; actual Cloudflare isolate memory remains unverified.
+
+See the [cosine-pair qualification](results/2026-12-02-sparse-cosine-qualification.json) and the [adjacent-pair qualification](results/2026-12-02-sparse-prepacked-qualification.json).
+
+## Rank-192 group projection candidate
 
 The C2EDGE05 build uses wider SIMD token tiles and rank-192 factors for each singleton group projection. It passed 61 development and 109 disjoint validation cases. In paired runs, full-request CPU was **27.88–27.93 ms** versus **33.15–33.16 ms** for C2EDGE04. Engineered memory was **96.94 MiB**. With bounded weight streaming, paired cold first-request latency was **188–189 ms** versus **310–415 ms**; these are disk-backed workerd runs, not R2 network or Cloudflare cold-start measurements. The validation run's process peaked around **181 MiB RSS**, including runtime and file-backed pages.
 

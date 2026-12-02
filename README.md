@@ -2,7 +2,7 @@
 
 Amazon Chronos-2 forecasting in a single Worker, using a model-specific, single-threaded WebAssembly SIMD engine. The Worker runs inference itself; it only fetches weights from storage.
 
-**Status:** P0 works in local `workerd`. The published results are local, not proof of Cloudflare memory limits, billed CPU, or cold start. No production deployment or browser support yet. See [RFC 0001](docs/rfcs/0001-chronos-2-edge-inference.md) and the [local evidence](docs/evaluation.md#current-qualified-candidate).
+**Status:** P0 works in local `workerd`. The published results are local, not proof of Cloudflare memory limits, billed CPU, or cold start. No production deployment or browser support yet. See [RFC 0001](docs/rfcs/0001-chronos-2-edge-inference.md) and the [local evidence](docs/evaluation.md#current-qualified-release).
 
 ## Run locally
 
