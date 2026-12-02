@@ -42,5 +42,6 @@ Validation aggregate WQL changed **−0.054%** and MASE **+0.281%** relative to 
 
 - **Reject:** A 12-token tile was slower than 8 (33.45 vs 28.85 ms in development); avoid assuming linear scale-up of SIMD register capacity.
 - **Keep and replicate:** Rank-192 singleton group projections plus bounded streaming retained local quality. A warm timing repeat was effectively tied with the immediately preceding research variant, so the promotion is against the previous shipped build and includes replicated first-request and memory evidence.
+- **Reject at promotion:** Rank-448 SVD on both feed-forward projections reduced development CPU to 23.26–23.32 ms and engineered memory to 82.13 MiB, but failed the disjoint validation fidelity and category MASE gates. It was not shipped; the validation failures must not be used to choose new ranks or layers.
 
 Next work: record initialization and resource accounting separately, increase memory headroom, broaden independent quality evidence, maintain CPU/memory alternatives, establish a local plateau, then validate actual Cloudflare execution. The local plateau and production-validation phases have not been completed.
