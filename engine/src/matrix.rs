@@ -84,13 +84,17 @@ impl Matrix {
         let stride = self.input.div_ceil(GROUP) * 4 + padded * BITS / 8;
         let weights = &weights[self.start..self.start + self.output * stride];
         let y = &mut y[..n * self.output];
-        for token in (0..n).step_by(4) {
+        for token in (0..n).step_by(8) {
             let out = &mut y[token * self.output..];
             match n - token {
                 1 => self.tile::<BITS, 1>(weights, stride, padded, token, out, x),
                 2 => self.tile::<BITS, 2>(weights, stride, padded, token, out, x),
                 3 => self.tile::<BITS, 3>(weights, stride, padded, token, out, x),
-                _ => self.tile::<BITS, 4>(weights, stride, padded, token, out, x),
+                4 => self.tile::<BITS, 4>(weights, stride, padded, token, out, x),
+                5 => self.tile::<BITS, 5>(weights, stride, padded, token, out, x),
+                6 => self.tile::<BITS, 6>(weights, stride, padded, token, out, x),
+                7 => self.tile::<BITS, 7>(weights, stride, padded, token, out, x),
+                _ => self.tile::<BITS, 8>(weights, stride, padded, token, out, x),
             }
         }
     }
