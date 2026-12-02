@@ -2,7 +2,7 @@
 //! derived from Amazon Chronos-2 (Apache-2.0); see model/lock.json.
 mod matrix;
 
-use matrix::{Matrix, Quantized, Reader};
+use matrix::{Matrix, Quantized, Reader, SparseMatrix};
 use std::{arch::wasm32::*, cell::RefCell};
 
 const D: usize = 768;
@@ -76,7 +76,7 @@ struct Layer {
     group_expand: Matrix,
     ff_norm: Vec<f32>,
     wi: Matrix,
-    wo: Matrix,
+    wo: SparseMatrix,
 }
 
 impl Layer {
@@ -92,7 +92,7 @@ impl Layer {
             group_expand: Matrix::read(r, GROUP_RANK, D)?,
             ff_norm: r.vector(D)?,
             wi: Matrix::read(r, D, FF)?,
-            wo: Matrix::read(r, FF, D)?,
+            wo: SparseMatrix::read(r, FF, D)?,
         })
     }
 
@@ -177,7 +177,7 @@ struct Model {
 impl Model {
     fn parse(w: &[u8]) -> Option<Self> {
         let mut r = Reader { bytes: w, pos: 0 };
-        if r.take(8)? != b"C2EDGE05" {
+        if r.take(8)? != b"C2EDGE26" {
             return None;
         }
         let input = Residual::read(&mut r, PATCH * 3, D)?;

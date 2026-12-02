@@ -1,6 +1,5 @@
-//! Narrow matrix format: row-major, independently scaled groups of up to 3072
-//! inputs, padded to 32 values. Each group has f32 scale and signed i8 weights
-//! (or unsigned nibbles biased by 8, stored as two 16-lane halves).
+//! One f32 scale per output row (stored in a separate scale plane), then
+//! row-major signed i8 weights or biased nibbles, padded to 32 values.
 use std::arch::wasm32::*;
 
 pub(crate) struct Reader<'a> {
@@ -34,19 +33,19 @@ pub(crate) struct Matrix {
     output: usize,
 }
 
-const GROUP: usize = 3072;
+const MAX_WIDTH: usize = 3072;
 
 impl Matrix {
     pub fn read(r: &mut Reader, input: usize, output: usize) -> Option<Self> {
         let [bits, 0, 0, 0] = *r.take(4)? else {
             return None;
         };
-        if !matches!(bits, 4 | 8) {
+        if !matches!(bits, 4 | 8) || !(1..=MAX_WIDTH).contains(&input) {
             return None;
         }
         let start = r.pos;
-        let stride = input.div_ceil(GROUP) * 4 + input.next_multiple_of(32) * bits as usize / 8;
-        r.take(stride * output)?;
+        let stride = input.next_multiple_of(32) * bits as usize / 8;
+        r.take((4 + stride) * output)?;
         Some(Self {
             start,
             bits,
@@ -70,7 +69,7 @@ impl Matrix {
         };
         assert_eq!(x.values.len(), x.scales.len() * padded);
         // Keep integer accumulation within i32, even at maximum quantized values:
-        // 3072 * 4095 * 127 < 2^31. Scale each group before summing in f32.
+        // 3072 * 4095 * 127 < 2^31. Scale after integer reduction.
         if self.bits == 8 {
             self.mul_impl::<8>(weights, y, &x);
         } else {
@@ -81,20 +80,21 @@ impl Matrix {
     fn mul_impl<const BITS: usize>(&self, weights: &[u8], y: &mut [f32], x: &Rows) {
         let n = x.scales.len();
         let padded = self.input.next_multiple_of(32);
-        let stride = self.input.div_ceil(GROUP) * 4 + padded * BITS / 8;
-        let weights = &weights[self.start..self.start + self.output * stride];
+        let stride = padded * BITS / 8;
+        let weights = &weights[self.start..self.start + self.output * (stride + 4)];
+        let (scales, weights) = weights.split_at(self.output * 4);
         let y = &mut y[..n * self.output];
         for token in (0..n).step_by(8) {
             let out = &mut y[token * self.output..];
             match n - token {
-                1 => self.tile::<BITS, 1>(weights, stride, padded, token, out, x),
-                2 => self.tile::<BITS, 2>(weights, stride, padded, token, out, x),
-                3 => self.tile::<BITS, 3>(weights, stride, padded, token, out, x),
-                4 => self.tile::<BITS, 4>(weights, stride, padded, token, out, x),
-                5 => self.tile::<BITS, 5>(weights, stride, padded, token, out, x),
-                6 => self.tile::<BITS, 6>(weights, stride, padded, token, out, x),
-                7 => self.tile::<BITS, 7>(weights, stride, padded, token, out, x),
-                _ => self.tile::<BITS, 8>(weights, stride, padded, token, out, x),
+                1 => self.tile::<BITS, 1>(weights, scales, stride, padded, token, out, x),
+                2 => self.tile::<BITS, 2>(weights, scales, stride, padded, token, out, x),
+                3 => self.tile::<BITS, 3>(weights, scales, stride, padded, token, out, x),
+                4 => self.tile::<BITS, 4>(weights, scales, stride, padded, token, out, x),
+                5 => self.tile::<BITS, 5>(weights, scales, stride, padded, token, out, x),
+                6 => self.tile::<BITS, 6>(weights, scales, stride, padded, token, out, x),
+                7 => self.tile::<BITS, 7>(weights, scales, stride, padded, token, out, x),
+                _ => self.tile::<BITS, 8>(weights, scales, stride, padded, token, out, x),
             }
         }
     }
@@ -102,38 +102,92 @@ impl Matrix {
     fn tile<const BITS: usize, const TOKENS: usize>(
         &self,
         weights: &[u8],
+        scales: &[u8],
         stride: usize,
         padded: usize,
         token: usize,
         y: &mut [f32],
         x: &Rows,
     ) {
-        for (row, bytes) in weights.chunks_exact(stride).enumerate() {
-            let mut sums = [0.0; TOKENS];
-            let mut cursor = 0;
-            for group in (0..padded).step_by(GROUP) {
-                let width = (padded - group).min(GROUP);
-                let scale = f32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
-                cursor += 4;
-                let block = &bytes[cursor..cursor + width * BITS / 8];
-                cursor += block.len();
-                // SAFETY: the input buffer has TOKENS valid rows from token,
-                // zero-padded to 32 lanes; block has width * BITS / 8 bytes.
-                // All loads are unaligned.
-                let dots = unsafe {
-                    dot_tile::<BITS, TOKENS>(
-                        block.as_ptr(),
-                        x.values.as_ptr().add(token * padded + group),
-                        padded,
-                        width,
-                    )
-                };
-                for k in 0..TOKENS {
-                    sums[k] += dots[k] as f32 * scale;
+        let x_scales: &[f32; TOKENS] = x.scales[token..token + TOKENS].try_into().unwrap();
+        let inputs = &x.values[token * padded..(token + TOKENS) * padded];
+        for (row, (block, scale)) in weights
+            .chunks_exact(stride)
+            .zip(scales.chunks_exact(4))
+            .enumerate()
+        {
+            let scale = f32::from_le_bytes(scale.try_into().unwrap());
+            // SAFETY: inputs has TOKENS valid rows padded to 32 columns, and
+            // block contains exactly padded * BITS / 8 bytes.
+            let dots = unsafe {
+                dot_tile::<BITS, TOKENS>(block.as_ptr(), inputs.as_ptr(), padded, padded)
+            };
+            for k in 0..TOKENS {
+                y[k * self.output + row] = (dots[k] as f32 * scale) * x_scales[k];
+            }
+        }
+    }
+}
+
+/// For an exact sparse input (such as after ReLU), weight panels are stored
+/// as [output block of 32][input pair][output lane][input in pair]. Scale
+/// and quantization match the corresponding dense eight-bit matrix.
+pub(crate) struct SparseMatrix(Matrix);
+
+impl SparseMatrix {
+    pub fn read(r: &mut Reader, input: usize, output: usize) -> Option<Self> {
+        let matrix = Matrix::read(r, input, output)?;
+        (matrix.bits == 8 && input.is_multiple_of(32) && output.is_multiple_of(32))
+            .then_some(Self(matrix))
+    }
+
+    pub fn mul(&self, bytes: &[u8], x: &[f32], n: usize, y: &mut [f32], q: &mut Quantized) {
+        let m = &self.0;
+        q.prepare(&x[..n * m.input], m.input);
+        let bytes = &bytes[m.start..m.start + m.output * (m.input + 4)];
+        let (scales, weights) = bytes.split_at(m.output * 4);
+        let mut active = Vec::with_capacity(m.input / 2);
+        for ((row, &gain), out) in q
+            .values
+            .chunks_exact(m.input)
+            .zip(&q.scales)
+            .zip(y.chunks_exact_mut(m.output))
+        {
+            active.clear();
+            for (index, pair) in row.chunks_exact(2).enumerate() {
+                let [a, b] = [pair[0], pair[1]];
+                // Little-endian i16 lanes [a, b]. Skip only when both are zero.
+                let packed = i32::from(a as u16) | (i32::from(b) << 16);
+                if packed != 0 {
+                    active.push((index * 64, packed));
                 }
             }
-            for k in 0..TOKENS {
-                y[k * self.output + row] = sums[k] * x.scales[token + k];
+            for (i, panel) in weights.chunks_exact(m.input * 32).enumerate() {
+                let out = &mut out[i * 32..][..32];
+                let scale = &scales[i * 128..][..128];
+                let mut acc = [i32x4_splat(0); 8];
+                for &(offset, packed) in &active {
+                    let lanes = i32x4_splat(packed);
+                    for (j, pair) in acc.chunks_exact_mut(2).enumerate() {
+                        // SAFETY: offset identifies one valid 64-byte input
+                        // pair in the panel; j reads one of four SIMD blocks.
+                        let w = unsafe { v128_load(panel.as_ptr().add(offset + j * 16).cast()) };
+                        pair[0] =
+                            i32x4_add(pair[0], i32x4_dot_i16x8(i16x8_extend_low_i8x16(w), lanes));
+                        pair[1] =
+                            i32x4_add(pair[1], i32x4_dot_i16x8(i16x8_extend_high_i8x16(w), lanes));
+                    }
+                }
+                for (j, v) in acc.into_iter().enumerate() {
+                    // SAFETY: j spans exactly eight nonoverlapping SIMD
+                    // blocks, all in both the scale and output slices.
+                    unsafe {
+                        let wscale = v128_load(scale.as_ptr().add(j * 16).cast());
+                        let value =
+                            f32x4_mul(f32x4_mul(f32x4_convert_i32x4(v), wscale), f32x4_splat(gain));
+                        v128_store(out.as_mut_ptr().add(j * 4).cast(), value);
+                    }
+                }
             }
         }
     }
