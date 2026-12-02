@@ -172,7 +172,7 @@ struct Model {
 impl Model {
     fn parse(w: &[u8]) -> Option<Self> {
         let mut r = Reader { bytes: w, pos: 0 };
-        if r.take(8)? != b"C2EDGE02" {
+        if r.take(8)? != b"C2EDGE03" {
             return None;
         }
         let input = Residual::read(&mut r, PATCH * 3, D)?;

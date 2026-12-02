@@ -1,4 +1,4 @@
-//! Narrow matrix format: row-major, independently scaled groups of up to 128
+//! Narrow matrix format: row-major, independently scaled groups of up to 768
 //! inputs, padded to 32 values. Each group has f32 scale and signed i8 weights
 //! (or unsigned nibbles biased by 8, stored as two 16-lane halves).
 use std::arch::wasm32::*;
@@ -34,7 +34,7 @@ pub(crate) struct Matrix {
     output: usize,
 }
 
-const GROUP: usize = 128;
+const GROUP: usize = 768;
 
 impl Matrix {
     pub fn read(r: &mut Reader, input: usize, output: usize) -> Option<Self> {
@@ -70,7 +70,7 @@ impl Matrix {
         };
         assert_eq!(x.values.len(), x.scales.len() * padded);
         // Keep integer accumulation within i32, even at maximum quantized values:
-        // 128 * 32760 * 127 < 2^31. Scale each group before summing in f32.
+        // 768 * 16380 * 127 < 2^31. Scale each group before summing in f32.
         if self.bits == 8 {
             self.mul_impl::<8>(weights, y, &x);
         } else {
@@ -158,7 +158,7 @@ impl Quantized {
             .zip(&mut self.scales)
         {
             let max = row.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
-            *scale = max / 32760.0;
+            *scale = max / 16380.0;
             // Using division only for the reciprocal keeps conversion cheap.
             let mul = if *scale > 0.0 { scale.recip() } else { 0.0 };
             for (a, b) in dst.iter_mut().zip(row) {
