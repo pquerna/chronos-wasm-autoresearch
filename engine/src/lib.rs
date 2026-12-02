@@ -280,9 +280,8 @@ fn relu(x: &mut [f32]) {
 
 fn norm(x: &[f32], weights: &[f32], y: &mut [f32]) {
     for (a, b) in x.chunks_exact(D).zip(y.chunks_exact_mut(D)) {
-        let inv = (a.iter().map(|v| v * v).sum::<f32>() / D as f32 + 1e-6)
-            .sqrt()
-            .recip();
+        let a: &[f32; D] = a.try_into().unwrap();
+        let inv = (dot(a, a) / D as f32 + 1e-6).sqrt().recip();
         for ((out, z), w) in b.iter_mut().zip(a).zip(weights) {
             *out = (*z * inv) * w;
         }
@@ -314,7 +313,7 @@ fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, x: &mut [f32]) {
             for (b, other) in scores.iter_mut().zip(k.chunks_exact(D)) {
                 let key = &other[offset..offset + HEAD];
                 // Unlike typical attention, the pinned model uses scale 1.
-                *b = head_dot(query.try_into().unwrap(), key.try_into().unwrap());
+                *b = dot::<HEAD>(query.try_into().unwrap(), key.try_into().unwrap());
                 max = max.max(*b);
             }
             let mut sum = 0.0;
@@ -323,8 +322,9 @@ fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, x: &mut [f32]) {
                 sum += *b;
             }
             result.fill(0.0);
+            let inv = sum.recip();
             for (p, other) in scores.iter().zip(v.chunks_exact(D)) {
-                let prob = p / sum;
+                let prob = p * inv;
                 for (a, b) in result.iter_mut().zip(&other[offset..offset + HEAD]) {
                     *a += prob * b;
                 }
@@ -333,12 +333,13 @@ fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, x: &mut [f32]) {
     }
 }
 
-/// Fixed 64-lane attention score. Changing accumulation order affects only
-/// rounding, not the RoPE, attention scale, or positions that participate.
+/// Fixed-width float dot for attention and RMSNorm. The only supported row
+/// widths are multiples of 16, so no SIMD load extends past either input.
 #[inline(always)]
-fn head_dot(q: &[f32; HEAD], k: &[f32; HEAD]) -> f32 {
+fn dot<const N: usize>(q: &[f32; N], k: &[f32; N]) -> f32 {
+    const { assert!(N % 16 == 0) };
     let mut accum = [f32x4_splat(0.0); 4];
-    for start in (0..HEAD).step_by(16) {
+    for start in (0..N).step_by(16) {
         for (i, v) in accum.iter_mut().enumerate() {
             let off = start + i * 4;
             // SAFETY: every load covers four in-bounds floats in a 16-float
