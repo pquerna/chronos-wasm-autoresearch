@@ -16,6 +16,12 @@
 
 ## Current qualified candidate
 
+The C2EDGE05 build uses wider SIMD token tiles and rank-192 factors for each singleton group projection. It passed 61 development and 109 disjoint validation cases. In paired runs, full-request CPU was **27.88–27.93 ms** versus **33.15–33.16 ms** for C2EDGE04. Engineered memory was **96.94 MiB**. With bounded weight streaming, paired cold first-request latency was **188–189 ms** versus **310–415 ms**; these are disk-backed workerd runs, not R2 network or Cloudflare cold-start measurements. The validation run's process peaked around **181 MiB RSS**, including runtime and file-backed pages.
+
+Validation WQL changed **+0.260%**, MASE **+0.644%**, and additional interval coverage error **−0.224 percentage points**. See the [paired receipts and local R2 smoke test](results/2026-12-02-low-rank.json).
+
+## Row-scaled int8 candidate
+
 With one weight scale per row, the C2EDGE04 build passed 61 development and 109 disjoint validation cases. In two paired runs its weighted full-request CPU was **33.24–33.26 ms** vs **40.76–40.82 ms** for the preceding release. That is about **18% less local CPU**. Engineered memory was **100.31 MiB** on validation; this does not establish deployment viability. On validation, aggregate WQL changed **+0.031%** and MASE **+0.539%**, and additional interval coverage error was **0.358 percentage points**. See the [paired release receipts](results/2026-12-02-row-int8.json).
 
 ## First qualified candidate
@@ -33,5 +39,8 @@ Validation aggregate WQL changed **−0.054%** and MASE **+0.281%** relative to 
 - **Reject:** Using 4-bit weights only in the FFN missed development MASE gates: +2.28% aggregate and +5.54% hourly. No timing was reported.
 - **Keep as an unqualified memory alternative:** Feed-forward six-bit weights passed development at 89.31 MiB engineered memory, but their unpack cost increased warm CPU to 51.11 ms. This is not an established CPU winner or deployed result.
 - **Keep and replicate:** Using 768-element and then whole-row int8 scales eliminated repeated integer reductions. Whole-row scaling passed the unchanged development and validation gates; the paired shipping decision compares against C2EDGE02, not against the noise-level difference between the two large group sizes.
+
+- **Reject:** A 12-token tile was slower than 8 (33.45 vs 28.85 ms in development); avoid assuming linear scale-up of SIMD register capacity.
+- **Keep and replicate:** Rank-192 singleton group projections plus bounded streaming retained local quality. A warm timing repeat was effectively tied with the immediately preceding research variant, so the promotion is against the previous shipped build and includes replicated first-request and memory evidence.
 
 Next work: record initialization and resource accounting separately, increase memory headroom, broaden independent quality evidence, maintain CPU/memory alternatives, establish a local plateau, then validate actual Cloudflare execution. The local plateau and production-validation phases have not been completed.

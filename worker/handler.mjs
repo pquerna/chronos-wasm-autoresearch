@@ -1,5 +1,6 @@
 const MAX_BODY = 16 * 1024;
 const MAX_ARTIFACT = 108 * 1024 * 1024;
+const ARTIFACT_CHUNK = 128 * 1024;
 const LEVELS = [0.1, 0.5, 0.9];
 
 class InputError extends Error {
@@ -83,16 +84,20 @@ async function loadModel(module, artifact, env) {
   const writer = digest.getWriter();
   // Handle rejection also if the stream has to be aborted before digesting.
   const checksum = digest.digest.then(bytes => new Uint8Array(bytes).toHex(), () => null);
-  const reader = body.getReader();
+  const reader = body.getReader({mode: 'byob'});
+  let buffer = new Uint8Array(ARTIFACT_CHUNK);
   let offset = 0;
   try {
     while (true) {
-      const {done, value} = await reader.read();
+      const {done, value} = await reader.read(buffer);
       if (done) break;
       if (offset + value.byteLength > size) throw new Error('Oversize artifact stream');
       target.set(value, offset);
       offset += value.byteLength;
       await writer.write(value);
+      // BYOB transfers the backing store to the returned view. Reuse the
+      // fixed-size allocation rather than queueing model-sized JS chunks.
+      buffer = new Uint8Array(value.buffer);
     }
     await writer.close();
     if (offset !== size || await checksum !== artifact.sha256 || !exports.finish_weights()) {
