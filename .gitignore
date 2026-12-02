@@ -1,3 +1,4 @@
+.auto/
 .cache/
 node_modules/
 target/
