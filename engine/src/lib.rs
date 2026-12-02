@@ -3,7 +3,7 @@
 mod matrix;
 
 use matrix::{Matrix, Quantized, Reader};
-use std::cell::RefCell;
+use std::{arch::wasm32::*, cell::RefCell};
 
 const D: usize = 768;
 const FF: usize = 3072;
@@ -314,7 +314,7 @@ fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, x: &mut [f32]) {
             for (b, other) in scores.iter_mut().zip(k.chunks_exact(D)) {
                 let key = &other[offset..offset + HEAD];
                 // Unlike typical attention, the pinned model uses scale 1.
-                *b = query.iter().zip(key).map(|(a, b)| a * b).sum();
+                *b = head_dot(query.try_into().unwrap(), key.try_into().unwrap());
                 max = max.max(*b);
             }
             let mut sum = 0.0;
@@ -331,6 +331,30 @@ fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, x: &mut [f32]) {
             }
         }
     }
+}
+
+/// Fixed 64-lane attention score. Changing accumulation order affects only
+/// rounding, not the RoPE, attention scale, or positions that participate.
+#[inline(always)]
+fn head_dot(q: &[f32; HEAD], k: &[f32; HEAD]) -> f32 {
+    let mut accum = [f32x4_splat(0.0); 4];
+    for start in (0..HEAD).step_by(16) {
+        for (i, v) in accum.iter_mut().enumerate() {
+            let off = start + i * 4;
+            // SAFETY: every load covers four in-bounds floats in a 16-float
+            // block of the fixed-width arrays; v128_load handles alignment.
+            let (q, k) = unsafe {
+                (
+                    v128_load(q.as_ptr().add(off).cast()),
+                    v128_load(k.as_ptr().add(off).cast()),
+                )
+            };
+            *v = f32x4_add(*v, f32x4_mul(q, k));
+        }
+    }
+    let sum = f32x4_add(f32x4_add(accum[0], accum[1]), f32x4_add(accum[2], accum[3]));
+    (f32x4_extract_lane::<0>(sum) + f32x4_extract_lane::<1>(sum))
+        + (f32x4_extract_lane::<2>(sum) + f32x4_extract_lane::<3>(sum))
 }
 
 struct State {
