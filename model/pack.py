@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Deterministic C2EDGE01 exporter for the pinned checkpoint; no calibration data."""
+"""Deterministic C2EDGE02 exporter for the pinned checkpoint; no calibration data."""
 import argparse
 import json
 import os
 import tempfile
+
+# Bound offline projection fusion to one BLAS thread (no effect on WASM).
+if __name__ == '__main__':
+    os.environ['OPENBLAS_NUM_THREADS'] = '1'
 
 import numpy as np
 from safetensors import safe_open
@@ -21,10 +25,7 @@ def pack(dst, t, ff_bits):
         x = tensor(name)
         dst.write(np.ascontiguousarray(x if rows is None else x[rows], dtype='<f4').tobytes())
 
-    def matrix(name, bits=8, rows=None):
-        x = tensor(name)
-        if rows is not None:
-            x = x[rows]
+    def encode_matrix(x, bits):
         n, m = x.shape
         dst.write(bytes([bits, 0, 0, 0]))
         # Interleave scale and weights inside each row and group. Only the
@@ -44,21 +45,29 @@ def pack(dst, t, ff_bits):
             records.extend((scale.astype('<f4').view(np.uint8), q.view(np.uint8)))
         dst.write(np.concatenate(records, axis=1).tobytes())
 
+    def matrix(name, bits=8, rows=None):
+        x = tensor(name)
+        encode_matrix(x if rows is None else x[rows], bits)
+
     def embedding(prefix, rows=None):
         for layer in ('hidden_layer', 'output_layer', 'residual_layer'):
             select = None if layer == 'hidden_layer' else rows
             matrix(f'{prefix}.{layer}.weight', rows=select)
             vector(f'{prefix}.{layer}.bias', rows=select)
 
-    dst.write(b'C2EDGE01')
+    dst.write(b'C2EDGE02')
     embedding('input_patch_embedding')
     vector('shared.weight', 1)
     for i in range(12):
         block = f'encoder.block.{i}.layer'
-        for j, projections in enumerate(('qkvo', 'vo')):
-            vector(f'{block}.{j}.layer_norm.weight')
-            for p in projections:
-                matrix(f'{block}.{j}.self_attention.{p}.weight')
+        vector(f'{block}.0.layer_norm.weight')
+        for p in 'qkvo':
+            matrix(f'{block}.0.self_attention.{p}.weight')
+        vector(f'{block}.1.layer_norm.weight')
+        group_attn = f'{block}.1.self_attention'
+        o = tensor(f'{group_attn}.o.weight').astype(np.float64)
+        v = tensor(f'{group_attn}.v.weight').astype(np.float64)
+        encode_matrix((o @ v).astype(np.float32), 8)
         vector(f'{block}.2.layer_norm.weight')
         for p in ('wi', 'wo'):
             matrix(f'{block}.2.mlp.{p}.weight', ff_bits)
@@ -88,7 +97,7 @@ def main():
             if os.path.exists(tmp):
                 os.unlink(tmp)
     metadata = {'key': f'chronos-2/{name}', 'sha256': digest, 'size': file.stat().st_size,
-                'checkpoint': LOCK['revision'], 'format': 'C2EDGE01', 'ffBits': args.ff_bits}
+                'checkpoint': LOCK['revision'], 'format': 'C2EDGE02', 'ffBits': args.ff_bits}
     generated = ROOT / 'worker/generated'
     generated.mkdir(parents=True, exist_ok=True)
     (generated / 'artifact.json').write_text(json.dumps(metadata, indent=2) + '\n')

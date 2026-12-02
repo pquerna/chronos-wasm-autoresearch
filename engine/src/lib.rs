@@ -71,8 +71,7 @@ struct Layer {
     v: Matrix,
     time_out: Matrix,
     group_norm: Vec<f32>,
-    group_v: Matrix,
-    group_out: Matrix,
+    group_projection: Matrix,
     ff_norm: Vec<f32>,
     wi: Matrix,
     wo: Matrix,
@@ -87,8 +86,7 @@ impl Layer {
             v: Matrix::read(r, D, D)?,
             time_out: Matrix::read(r, D, D)?,
             group_norm: r.vector(D)?,
-            group_v: Matrix::read(r, D, D)?,
-            group_out: Matrix::read(r, D, D)?,
+            group_projection: Matrix::read(r, D, D)?,
             ff_norm: r.vector(D)?,
             wi: Matrix::read(r, D, FF)?,
             wo: Matrix::read(r, FF, D)?,
@@ -122,11 +120,11 @@ impl Layer {
         add(state, tmp);
 
         // A fully observed singleton group has one valid key at each time.
-        // softmax([dot(q,k)]) = [1], so group Q/K are provably unused.
+        // softmax([dot(q,k)]) = [1], so with no bias or activation
+        // between projections this becomes a single (O × V) matrix.
         norm(state, &self.group_norm, x);
-        self.group_v.mul(w, x, n, tmp, &mut s.quant);
-        self.group_out.mul(w, tmp, n, x, &mut s.quant);
-        add(state, x);
+        self.group_projection.mul(w, x, n, tmp, &mut s.quant);
+        add(state, tmp);
 
         norm(state, &self.ff_norm, x);
         let hidden = &mut s.hidden[..n * FF];
@@ -173,7 +171,7 @@ struct Model {
 impl Model {
     fn parse(w: &[u8]) -> Option<Self> {
         let mut r = Reader { bytes: w, pos: 0 };
-        if r.take(8)? != b"C2EDGE01" {
+        if r.take(8)? != b"C2EDGE02" {
             return None;
         }
         let input = Residual::read(&mut r, PATCH * 3, D)?;
