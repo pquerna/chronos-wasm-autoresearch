@@ -57,16 +57,29 @@ impl Matrix {
 
     pub fn mul(&self, weights: &[u8], x: &[f32], n: usize, y: &mut [f32], scratch: &mut Quantized) {
         scratch.prepare(&x[..n * self.input], self.input);
+        self.mul_prepared(weights, y, scratch, 0);
+    }
+
+    /// Reuse a prepared input on projections of the same rows and width.
+    /// `first` skips context rows when only future queries are needed.
+    pub fn mul_prepared(&self, weights: &[u8], y: &mut [f32], x: &Quantized, first: usize) {
+        let padded = self.input.next_multiple_of(32);
+        let x = Rows {
+            values: &x.values[first * padded..],
+            scales: &x.scales[first..],
+        };
+        assert_eq!(x.values.len(), x.scales.len() * padded);
         // Keep integer accumulation within i32, even at maximum quantized values:
         // 128 * 32760 * 127 < 2^31. Scale each group before summing in f32.
         if self.bits == 8 {
-            self.mul_impl::<8>(weights, n, y, scratch);
+            self.mul_impl::<8>(weights, y, &x);
         } else {
-            self.mul_impl::<4>(weights, n, y, scratch);
+            self.mul_impl::<4>(weights, y, &x);
         }
     }
 
-    fn mul_impl<const BITS: usize>(&self, weights: &[u8], n: usize, y: &mut [f32], x: &Quantized) {
+    fn mul_impl<const BITS: usize>(&self, weights: &[u8], y: &mut [f32], x: &Rows) {
+        let n = x.scales.len();
         let padded = self.input.next_multiple_of(32);
         let stride = self.input.div_ceil(GROUP) * 4 + padded * BITS / 8;
         let weights = &weights[self.start..self.start + self.output * stride];
@@ -89,7 +102,7 @@ impl Matrix {
         padded: usize,
         token: usize,
         y: &mut [f32],
-        x: &Quantized,
+        x: &Rows,
     ) {
         for (row, bytes) in weights.chunks_exact(stride).enumerate() {
             let mut sums = [0.0; TOKENS];
@@ -122,6 +135,11 @@ impl Matrix {
     }
 }
 
+struct Rows<'a> {
+    values: &'a [i16],
+    scales: &'a [f32],
+}
+
 #[derive(Default)]
 pub(crate) struct Quantized {
     values: Vec<i16>,
@@ -129,7 +147,7 @@ pub(crate) struct Quantized {
 }
 
 impl Quantized {
-    fn prepare(&mut self, x: &[f32], width: usize) {
+    pub(crate) fn prepare(&mut self, x: &[f32], width: usize) {
         let padded = width.next_multiple_of(32);
         let tokens = x.len() / width;
         self.values.resize(tokens * padded, 0);

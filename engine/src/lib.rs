@@ -106,9 +106,10 @@ impl Layer {
         let n = keys - first_query;
         let x = &mut s.norm[..keys * D];
         norm(state, &self.time_norm, x);
-        self.q.mul(w, &x[start..], n, &mut s.q, &mut s.quant);
-        self.k.mul(w, x, keys, &mut s.k, &mut s.quant);
-        self.v.mul(w, x, keys, &mut s.v, &mut s.quant);
+        s.quant.prepare(x, D);
+        self.q.mul_prepared(w, &mut s.q, &s.quant, first_query);
+        self.k.mul_prepared(w, &mut s.k, &s.quant, 0);
+        self.v.mul_prepared(w, &mut s.v, &s.quant, 0);
         let queries = &mut s.q[..n * D];
         rotate(queries, &rope[first_query * (HEAD / 2)..]);
         rotate(&mut s.k[..keys * D], rope);
