@@ -1,0 +1,11 @@
+name = "chronos-2-edge"
+main = "worker/index.mjs"
+compatibility_date = "2026-12-01"
+# Do not publish an unauthenticated endpoint by default. Configure a route
+# and an access policy only for the explicit Phase F validation campaign.
+workers_dev = false
+preview_urls = false
+
+[[r2_buckets]]
+binding = "ARTIFACTS"
+bucket_name = "chronos-2-artifacts"

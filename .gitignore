@@ -1,0 +1,7 @@
+.cache/
+node_modules/
+target/
+worker/generated/
+__pycache__/
+*.pyc
+.wrangler/
