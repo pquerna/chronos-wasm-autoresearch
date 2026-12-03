@@ -1,0 +1,78 @@
+{
+  "scope": "Frozen public-source development diagnostics; no independent promotion evidence",
+  "gates_changed": false,
+  "promotion_qualified": false,
+  "attempts": [
+    {
+      "attempt": 21,
+      "source_ref": "ef52ffa5437ea9b118c03f85345caf5bf76d0517",
+      "receipt": ".cache/rfc2/attempt-20261203T175519-32035/report.json",
+      "receipt_sha256": "eb900a6056d56573d1652d423e953466401a6195343d6b5e0698ad08757a3cec",
+      "panel_sha256": "d52df1268ef8ca001e737a0c68220c113ac2a8b88e9cf98607577e53b59a9fec",
+      "artifact": {
+        "key": "chronos-2/f7fd11b480c2f551d008133e4d627bd47e83fe9157b9c9d18fb1feb293e963a8.bin",
+        "sha256": "f7fd11b480c2f551d008133e4d627bd47e83fe9157b9c9d18fb1feb293e963a8",
+        "size": 418580000,
+        "checkpoint": "29ec3766d36d6f73f0696f85560a422f50e8498c",
+        "format": "C2FP32B1",
+        "ffBits": 32,
+        "ffPairing": "original",
+        "groupRank": 768,
+        "developmentAblation": "encoder_dual_int8_materialized_fp32",
+        "encoderWeightComponents": 2,
+        "encoderComponentBits": 8,
+        "diagnosticMaterialization": "FP32; no runtime memory saving",
+        "outputWeightBits": 32
+      },
+      "wasm_sha256": "d8eda85a277130bd78834c60a1d8934d2796681be8464a08bc5779c576746840",
+      "summary": {
+        "failures": [
+          "chronos-benchmark-ii excess severity: 1.07642678e-08",
+          "fev-bench excess severity: 9.49545502e-10",
+          "gift-eval excess severity: 4.32247435e-10",
+          "synthetic zero/1/1 fidelity: mean=0.647926, max=3.62396"
+        ],
+        "raw_crossing_excess_pp": 0.0,
+        "worst_standardized_error": 3.6239624023437496,
+        "diagnostic_only": true,
+        "promotion_qualified": false,
+        "undefined_metrics": "Retained in task scores; symmetric undefined pairs reported, asymmetric undefined fails"
+      }
+    },
+    {
+      "attempt": 22,
+      "source_ref": "cf3a4d7e61a4830be0b3fc223699e4bba62ab22c",
+      "receipt": ".cache/rfc2/attempt-20261203T234755-30921/report.json",
+      "receipt_sha256": "fa83f21b2254a3b7a53148bc296b98875932dcdd51667d51cc8eaa3101625763",
+      "panel_sha256": "d52df1268ef8ca001e737a0c68220c113ac2a8b88e9cf98607577e53b59a9fec",
+      "artifact": {
+        "key": "chronos-2/ddedba3a3be749e2087215a0c99102d3b908234fb9812cfd10cebb9dde2854c6.bin",
+        "sha256": "ddedba3a3be749e2087215a0c99102d3b908234fb9812cfd10cebb9dde2854c6",
+        "size": 418580000,
+        "checkpoint": "29ec3766d36d6f73f0696f85560a422f50e8498c",
+        "format": "C2FP32B1",
+        "ffBits": 32,
+        "ffPairing": "original",
+        "groupRank": 768,
+        "developmentAblation": "encoder_triple_int8_materialized_fp32",
+        "encoderWeightComponents": 3,
+        "encoderComponentBits": 8,
+        "diagnosticMaterialization": "FP32; no runtime memory saving",
+        "outputWeightBits": 32
+      },
+      "wasm_sha256": "d8eda85a277130bd78834c60a1d8934d2796681be8464a08bc5779c576746840",
+      "summary": {
+        "failures": [
+          "chronos-benchmark-ii excess severity: 2.8853974e-10",
+          "fev-bench excess severity: 7.68962484e-10",
+          "gift-eval excess severity: 6.15845585e-11"
+        ],
+        "raw_crossing_excess_pp": 0.0,
+        "worst_standardized_error": 0.07748603820800781,
+        "diagnostic_only": true,
+        "promotion_qualified": false,
+        "undefined_metrics": "Retained in task scores; symmetric undefined pairs reported, asymmetric undefined fails"
+      }
+    }
+  ]
+}
