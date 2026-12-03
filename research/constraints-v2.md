@@ -1,6 +1,6 @@
 # Fixed constraints: quality-first Chronos-2 autoresearch
 
-**Status:** Proposed. Use only after owner approval of [RFC 0002](../docs/rfcs/0002-quality-first-autoresearch.md) and its frozen executable gates. This file does not start a session or modify the active `.auto/` protocol.
+**Status:** Approved for local research by the owner's instruction to run v2 / RFC 2. Follow [RFC 0002](../docs/rfcs/0002-quality-first-autoresearch.md). Independent promotion access remains unprovisioned; no release promotion is authorized. The active `.auto/` protocol records the current phase and executable development diagnostics.
 
 ## Objective order
 

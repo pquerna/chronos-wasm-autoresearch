@@ -1,6 +1,6 @@
 # RFC 0002: Quality-first Chronos-2 autoresearch reset
 
-- **Status:** Proposed; protocol and new gates require owner approval before execution.
+- **Status:** Approved for local research by the owner's instruction to run v2 / RFC 2. Independent promotion access remains unprovisioned; no release promotion is authorized.
 - **Scope:** Repair forecast fidelity and uncertainty failures, then optimize resource use within separately declared context profiles.
 - **Supersedes:** The CPU-first research objective for the next session, not RFC 0001, historical receipts, or the released API.
 - **Agent constraints:** [`../../research/constraints-v2.md`](../../research/constraints-v2.md).
