@@ -39,7 +39,7 @@ def cosine_pairs(wi, rms_gain):
     return pairs
 
 
-def pack(dst, t, ff_bits, ff_pairing):
+def pack(dst, t, ff_bits, ff_pairing, benchmark=False):
     def tensor(name):
         return t.get_tensor(name)
 
@@ -76,7 +76,7 @@ def pack(dst, t, ff_bits, ff_pairing):
             matrix(f'{prefix}.{layer}.weight', rows=select)
             vector(f'{prefix}.{layer}.bias', rows=select)
 
-    dst.write(b'C2EDGE26')
+    dst.write(b'C2BENCH1' if benchmark else b'C2EDGE26')
     embedding('input_patch_embedding')
     vector('shared.weight', 1)
     for i in range(12):
@@ -105,7 +105,8 @@ def pack(dst, t, ff_bits, ff_pairing):
         encode_matrix(wi, ff_bits)
         encode_matrix(wo, 8, sparse=True)
     vector('encoder.final_layer_norm.weight')
-    rows = [16 * q + t for q in (2, 10, 18) for t in range(16)]
+    indices = range(2, 19, 2) if benchmark else (2, 10, 18)
+    rows = [16 * q + t for q in indices for t in range(16)]
     embedding('output_patch_embedding', rows)
 
 
@@ -113,6 +114,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ff-bits', type=int, choices=[4, 8], default=8)
     parser.add_argument('--ff-pairing', choices=['cosine', 'adjacent'], default='cosine')
+    parser.add_argument('--benchmark', action='store_true', help='nine native decile outputs; separate benchmark artifact')
     args = parser.parse_args()
     verify()
     out = ROOT / '.cache/artifacts/chronos-2'
@@ -121,7 +123,7 @@ def main():
         tmp = dst.name
         try:
             with safe_open(MODEL / 'model.safetensors', framework='numpy') as t:
-                pack(dst, t, args.ff_bits, args.ff_pairing)
+                pack(dst, t, args.ff_bits, args.ff_pairing, args.benchmark)
             dst.close()
             digest = sha256(out / tmp)
             name = f'{digest}.bin'
@@ -131,7 +133,7 @@ def main():
             if os.path.exists(tmp):
                 os.unlink(tmp)
     metadata = {'key': f'chronos-2/{name}', 'sha256': digest, 'size': file.stat().st_size,
-                'checkpoint': LOCK['revision'], 'format': 'C2EDGE26', 'ffBits': args.ff_bits,
+                'checkpoint': LOCK['revision'], 'format': 'C2BENCH1' if args.benchmark else 'C2EDGE26', 'ffBits': args.ff_bits,
                 'ffPairing': args.ff_pairing}
     generated = ROOT / 'worker/generated'
     generated.mkdir(parents=True, exist_ok=True)

@@ -10,11 +10,12 @@ class InputError extends Error {
   }
 }
 
-async function readInput(request) {
+async function readInput(request, contract) {
+  const {maxContext, maxHorizon, maxBody, minContext = 16} = contract;
   if (!/^application\/json\s*(?:;|$)/i.test(request.headers.get('content-type') ?? '')) {
     throw new InputError('Content-Type must be application/json', 415);
   }
-  if (Number(request.headers.get('content-length')) > MAX_BODY) {
+  if (Number(request.headers.get('content-length')) > maxBody) {
     throw new InputError('Request body too large', 413);
   }
   if (!request.body) throw new InputError('Request body required');
@@ -28,7 +29,7 @@ async function readInput(request) {
       const {done, value} = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > MAX_BODY) throw new InputError('Request body too large', 413);
+      if (bytes > maxBody) throw new InputError('Request body too large', 413);
       text += decoder.decode(value, {stream: true});
     }
     data = JSON.parse(text + decoder.decode());
@@ -43,12 +44,12 @@ async function readInput(request) {
     throw new InputError('Provide only history and horizon');
   }
   const {history, horizon} = data;
-  if (!Array.isArray(history) || history.length < 16 || history.length > 512 ||
-      !history.every(value => typeof value === 'number' && Number.isFinite(Math.fround(value)))) {
-    throw new InputError('history must contain 16–512 numbers representable as finite float32');
+  if (!Array.isArray(history) || history.length < minContext || history.length > maxContext ||
+      !history.every(value => (contract.supportMissing && value === null) || (typeof value === 'number' && Number.isFinite(Math.fround(value))))) {
+    throw new InputError(`history must contain ${minContext}–${maxContext} numbers representable as finite float32`);
   }
-  if (!Number.isInteger(horizon) || horizon < 1 || horizon > 64) {
-    throw new InputError('horizon must be an integer in [1, 64]');
+  if (!Number.isInteger(horizon) || horizon < 1 || horizon > maxHorizon) {
+    throw new InputError(`horizon must be an integer in [1, ${maxHorizon}]`);
   }
   return {history, horizon};
 }
@@ -113,7 +114,8 @@ async function loadModel(module, artifact, env) {
   return exports;
 }
 
-export function createWorker(module, artifact) {
+export function createWorker(module, artifact, contract = {maxContext: 512, maxHorizon: 64, maxBody: MAX_BODY, quantiles: LEVELS}) {
+  const levels = contract.quantiles;
   let engine;
   let loading;
   return {
@@ -126,7 +128,7 @@ export function createWorker(module, artifact) {
       if (request.method !== 'POST') return Response.json({error: 'Method not allowed'}, {status: 405, headers: {allow: 'POST'}});
       let input;
       try {
-        input = await readInput(request);
+        input = await readInput(request, contract);
       } catch (error) {
         if (!(error instanceof InputError)) throw error;
         return Response.json({error: error.message}, {status: error.status});
@@ -147,14 +149,15 @@ export function createWorker(module, artifact) {
       const {history, horizon} = input;
       // No awaits between writing input and copying output: one isolate's
       // scratch space is exclusive to the synchronous WASM call.
-      new Float32Array(engine.memory.buffer, engine.history_ptr(), history.length).set(history);
+      new Float32Array(engine.memory.buffer, engine.history_ptr(), history.length).set(
+        contract.supportMissing ? history.map(x => x === null ? NaN : x) : history);
       if (!engine.forecast(history.length, horizon)) {
         return Response.json({error: 'Model produced no finite forecast'}, {status: 500});
       }
-      const output = new Float64Array(engine.memory.buffer, engine.result_ptr(), horizon * LEVELS.length);
-      const values = Array.from({length: horizon}, (_, t) => Array.from(output.subarray(3 * t, 3 * t + 3)));
+      const output = new Float64Array(engine.memory.buffer, engine.result_ptr(), horizon * levels.length);
+      const values = Array.from({length: horizon}, (_, t) => Array.from(output.subarray(levels.length * t, levels.length * (t + 1))));
       const options = env.LOCAL_DIAGNOSTICS === '1' ? {headers: {'x-chronos-linear-bytes': String(engine.memory.buffer.byteLength)}} : undefined;
-      return Response.json({quantiles: LEVELS, values}, options);
+      return Response.json({quantiles: levels, values}, options);
     },
   };
 }

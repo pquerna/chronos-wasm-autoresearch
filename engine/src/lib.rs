@@ -10,11 +10,21 @@ const FF: usize = 3072;
 const PATCH: usize = 16;
 const HEAD: usize = 64;
 const GROUP_RANK: usize = 192;
+#[cfg(not(feature = "benchmark"))]
 const MAX_CONTEXT: usize = 512;
+#[cfg(feature = "benchmark")]
+const MAX_CONTEXT: usize = 8192;
+#[cfg(not(feature = "benchmark"))]
 const MAX_HORIZON: usize = 64;
+#[cfg(feature = "benchmark")]
+const MAX_HORIZON: usize = 1024;
 const MAX_TOKENS: usize = MAX_CONTEXT / PATCH + 1 + MAX_HORIZON / PATCH;
+#[cfg(not(feature = "benchmark"))]
 const Q: usize = 3;
+#[cfg(feature = "benchmark")]
+const Q: usize = 9;
 const MAX_WEIGHTS: usize = 108 * 1024 * 1024;
+const MIN_CONTEXT: usize = if cfg!(feature = "benchmark") { 1 } else { 16 };
 
 struct Linear {
     w: Matrix,
@@ -101,6 +111,7 @@ impl Layer {
         w: &[u8],
         state: &mut [f32],
         first_query: usize,
+        key_mask: &[bool],
         rope: &[(f32, f32)],
         s: &mut Scratch,
     ) {
@@ -118,7 +129,7 @@ impl Layer {
         rotate(&mut s.k[..keys * D], rope);
         let x = &mut x[start..];
         let state = &mut state[start..];
-        attend(queries, &s.k, &s.v, keys, x);
+        attend(queries, &s.k, &s.v, keys, key_mask, x);
         let tmp = &mut s.temp[..n * D];
         self.time_out.mul(w, x, n, tmp, &mut s.quant);
         add(state, tmp);
@@ -177,7 +188,12 @@ struct Model {
 impl Model {
     fn parse(w: &[u8]) -> Option<Self> {
         let mut r = Reader { bytes: w, pos: 0 };
-        if r.take(8)? != b"C2EDGE26" {
+        let magic = if cfg!(feature = "benchmark") {
+            b"C2BENCH1"
+        } else {
+            b"C2EDGE26"
+        };
+        if r.take(8)? != magic {
             return None;
         }
         let input = Residual::read(&mut r, PATCH * 3, D)?;
@@ -215,12 +231,27 @@ impl Model {
         let c = history.len().div_ceil(PATCH);
         let f = horizon.div_ceil(PATCH);
         let n = c + 1 + f;
-        let loc = history.iter().map(|&x| f64::from(x)).sum::<f64>() / history.len() as f64;
-        let var = history
-            .iter()
-            .map(|&x| (f64::from(x) - loc).powi(2))
-            .sum::<f64>()
-            / history.len() as f64;
+        let observed = history.iter().filter(|x| x.is_finite()).count();
+        let loc = if observed > 0 {
+            history
+                .iter()
+                .filter(|x| x.is_finite())
+                .map(|&x| f64::from(x))
+                .sum::<f64>()
+                / observed as f64
+        } else {
+            0.0
+        };
+        let var = if observed > 0 {
+            history
+                .iter()
+                .filter(|x| x.is_finite())
+                .map(|&x| (f64::from(x) - loc).powi(2))
+                .sum::<f64>()
+                / observed as f64
+        } else {
+            1.0
+        };
         // Upstream uses f32 variance and uses epsilon only if it rounds to
         // zero. Widen the accumulation when the f32 variance would overflow.
         let scale = match var as f32 {
@@ -230,12 +261,15 @@ impl Model {
         };
         let padding = c * PATCH - history.len();
         let mut patches = [0.0; MAX_TOKENS * PATCH * 3];
+        let mut key_mask = [true; MAX_TOKENS];
+        key_mask[..c].fill(false);
         for p in 0..c {
             for j in 0..PATCH {
                 let t = p * PATCH + j;
                 let off = p * PATCH * 3 + j;
                 patches[off] = (t as f32 - (c * PATCH) as f32) / 8192.0;
-                if t >= padding {
+                if t >= padding && history[t - padding].is_finite() {
+                    key_mask[p] = true;
                     patches[off + PATCH] =
                         (((f64::from(history[t - padding]) - loc) / scale) as f32).asinh();
                     patches[off + PATCH * 2] = 1.0;
@@ -256,7 +290,7 @@ impl Model {
             // future states. All operations after time attention are local
             // to a token in the singleton-series contract.
             let first_query = if i + 1 == self.layers.len() { c + 1 } else { 0 };
-            layer.run(w, &mut state, first_query, &self.rope, s);
+            layer.run(w, &mut state, first_query, &key_mask[..n], &self.rope, s);
         }
         let mut future = [0.0; MAX_HORIZON / PATCH * D];
         norm(&state[(c + 1) * D..], &self.final_norm, &mut future);
@@ -304,7 +338,7 @@ fn rotate(x: &mut [f32], rope: &[(f32, f32)]) {
     }
 }
 
-fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, x: &mut [f32]) {
+fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, key_mask: &[bool], x: &mut [f32]) {
     let mut scores = [0.0f32; MAX_TOKENS];
     for (qr, out) in q.chunks_exact(D).zip(x.chunks_exact_mut(D)) {
         for (head, (query, result)) in qr
@@ -315,7 +349,11 @@ fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, x: &mut [f32]) {
             let offset = head * HEAD;
             let scores = &mut scores[..n];
             let mut max = f32::NEG_INFINITY;
-            for (b, other) in scores.iter_mut().zip(k.chunks_exact(D)) {
+            for ((b, other), &valid) in scores.iter_mut().zip(k.chunks_exact(D)).zip(key_mask) {
+                if !valid {
+                    *b = f32::NEG_INFINITY;
+                    continue;
+                }
                 let key = &other[offset..offset + HEAD];
                 // Unlike typical attention, the pinned model uses scale 1.
                 *b = dot::<HEAD>(query.try_into().unwrap(), key.try_into().unwrap());
@@ -414,13 +452,16 @@ pub extern "C" fn result_ptr() -> *const f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn forecast(context: usize, horizon: usize) -> i32 {
-    if !(16..=MAX_CONTEXT).contains(&context) || !(1..=MAX_HORIZON).contains(&horizon) {
+    if !(MIN_CONTEXT..=MAX_CONTEXT).contains(&context) || !(1..=MAX_HORIZON).contains(&horizon) {
         return 0;
     }
     STATE.with_borrow_mut(|s| {
         let Some(model) = &s.model else { return 0 };
         let input = &s.history[..context];
-        if !input.iter().all(|x| x.is_finite()) {
+        if !input
+            .iter()
+            .all(|x| x.is_finite() || (cfg!(feature = "benchmark") && x.is_nan()))
+        {
             return 0;
         }
         let result = &mut s.result[..horizon * Q];
