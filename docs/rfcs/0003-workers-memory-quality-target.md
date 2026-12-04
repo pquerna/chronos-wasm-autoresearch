@@ -1,6 +1,6 @@
 # RFC 0003: Closest-to-FP32 quality under the Workers memory ceiling
 
-**Status:** Target/design specified; streaming implementation and executable memory gate remain to be built. This does not activate a new experiment session, relax RFC2 gates or authorize deployment.
+**Status:** Superseded by [RFC 0004: resident student distillation](0004-resident-student-distillation.md). The owner rejected per-forecast large-model streaming as a Workers mismatch. Retained as a design record only; do not activate or implement this target by default.
 
 **Machine-readable target:** [workers-memory-quality.json](../../research/targets/workers-memory-quality.json).
 

@@ -1,8 +1,8 @@
 {
   "version": 1,
   "name": "Chronos-2: quality-first under the Workers memory ceiling",
-  "status": "specified_not_yet_executable",
-  "activation": "Separate target. Do not overwrite the active RFC2 evaluator, change its gates, reset its history, or deploy merely by reading this file.",
+  "status": "superseded_by_workers_resident_student",
+  "activation": "Superseded by research/targets/workers-resident-student.json and RFC0004. Owner rejected per-forecast large-model streaming; retain this specification as history, not an active implementation target.",
   "priority": [
     "Hard memory feasibility for every supported profile",
     "Nearest stock full-model quality under identical inference semantics",
