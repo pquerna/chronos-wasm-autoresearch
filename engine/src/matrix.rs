@@ -200,26 +200,27 @@ impl Matrix {
             return false;
         };
         let padded = self.input.next_multiple_of(32);
-        for (row, out) in x
-            .chunks_exact(self.input)
-            .zip(y.chunks_exact_mut(self.output))
-        {
-            for (i, dst) in out.iter_mut().enumerate() {
+        // At most one decoded weight row (12KiB) is resident. Reuse it for
+        // all tokens instead of decoding every weight again for each token.
+        let mut decoded = vec![0.0; self.input];
+        for i in 0..self.output {
+            for (j, weight) in decoded.iter_mut().enumerate() {
+                *weight = exact.value(bytes, i * padded + j);
+            }
+            for (token, row) in x.chunks_exact(self.input).enumerate() {
                 let mut sum = f32x4_splat(0.0);
                 for j in (0..self.input).step_by(4) {
-                    let base = i * padded + j;
-                    let w = f32x4(
-                        exact.value(bytes, base),
-                        exact.value(bytes, base + 1),
-                        exact.value(bytes, base + 2),
-                        exact.value(bytes, base + 3),
-                    );
-                    // SAFETY: j addresses four valid original input values.
-                    let input = unsafe { v128_load(row.as_ptr().add(j).cast()) };
-                    // Exactly the original FP32 lane accumulation order.
+                    // SAFETY: both loads address four valid row values.
+                    let (w, input) = unsafe {
+                        (
+                            v128_load(decoded.as_ptr().add(j).cast()),
+                            v128_load(row.as_ptr().add(j).cast()),
+                        )
+                    };
+                    // Preserve the original lane accumulation and reduction.
                     sum = f32x4_add(sum, f32x4_mul(w, input));
                 }
-                *dst = f32x4_extract_lane::<0>(sum)
+                y[token * self.output + i] = f32x4_extract_lane::<0>(sum)
                     + f32x4_extract_lane::<1>(sum)
                     + f32x4_extract_lane::<2>(sum)
                     + f32x4_extract_lane::<3>(sum);
