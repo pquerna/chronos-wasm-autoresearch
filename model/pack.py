@@ -2,6 +2,7 @@
 """Deterministic C2EDGE26 exporter for the pinned checkpoint; no calibration data."""
 import argparse
 import json
+import heapq
 import os
 import tempfile
 
@@ -43,27 +44,61 @@ def cosine_pairs(wi, rms_gain):
 
 
 def exact_word_dictionary(dst, x):
-    """Lossless FP32 high-word dictionary plus raw low words; no floats changed."""
+    """Lossless canonical Huffman high words, row offsets and raw low words."""
     words = np.ascontiguousarray(x, dtype='<f4').view('<u4').reshape(-1)
-    high = (words >> 16).astype('<u2')
-    dictionary, indices = np.unique(high, return_inverse=True)
-    bits = (len(dictionary) - 1).bit_length()
+    dictionary, indices, counts = np.unique((words >> 16).astype('<u2'), return_inverse=True, return_counts=True)
+    size = len(dictionary)
+    heap = [(int(n), i, i) for i, n in enumerate(counts)]
+    heapq.heapify(heap)
+    nodes = [None] * size
+    serial = size
+    while len(heap) > 1:
+        a, _, left = heapq.heappop(heap); b, _, right = heapq.heappop(heap)
+        node = len(nodes); nodes.append((left, right))
+        heapq.heappush(heap, (a+b, serial, node)); serial += 1
+    lengths = np.zeros(size, dtype=np.uint8)
+    stack = [(heap[0][2], 0)]
+    while stack:
+        node, depth = stack.pop()
+        if node < size: lengths[node] = depth
+        else:
+            a, b = nodes[node]; stack.extend(((a,depth+1),(b,depth+1)))
+    maximum = int(lengths.max())
+    assert maximum <= 32, 'Unsupported canonical code length'
+    reverse_codes = np.zeros(size, dtype=np.uint64)
+    code = previous = 0
+    for i in sorted(range(size), key=lambda j:(int(lengths[j]),j)):
+        length = int(lengths[i]); code <<= length-previous
+        reverse_codes[i] = int(f'{code:0{length}b}'[::-1],2) if length else 0
+        code += 1; previous = length
+    rows, width = x.shape
+    code_lengths = lengths[indices].reshape(rows,width).astype(np.uint64)
+    row_bytes = (code_lengths.sum(axis=1)+7)//8
+    offsets = np.concatenate(([0], np.cumsum(row_bytes))).astype('<u4')
+    total = int(offsets[-1]); packed = np.zeros(total+8,dtype=np.uint8)
+    if maximum:
+        within = np.cumsum(code_lengths,axis=1)-code_lengths
+        positions = within+offsets[:-1,None].astype(np.uint64)*8
+        byte_indices = (positions.reshape(-1)//8).astype(np.intp)
+        shifted = reverse_codes[indices] << (positions.reshape(-1)%8)
+        for b in range((maximum+14)//8):
+            np.bitwise_or.at(packed,byte_indices+b,((shifted>>(8*b))&255).astype(np.uint8))
     start = dst.tell()
-    dst.write(bytes([bits, 0, 0, 0]))
-    dst.write(np.asarray([len(dictionary)], dtype='<u4').tobytes())
-    dst.write(dictionary.astype('<u2').tobytes())
-    if bits:
-        bit_values = ((indices.astype(np.uint32)[:, None] >> np.arange(bits, dtype=np.uint32)) & 1).astype(np.uint8)
-        dst.write(np.packbits(bit_values.reshape(-1), bitorder='little').tobytes())
-    dst.write((words & 65535).astype('<u2').tobytes())
-    return words.size * 4, dst.tell() - start
+    dst.write(bytes([maximum,0,0,0]))
+    dst.write(np.asarray([size],dtype='<u4').tobytes())
+    dst.write(dictionary.astype('<u2').tobytes()); dst.write(lengths.tobytes())
+    dst.write(offsets.tobytes()); dst.write(packed[:total].tobytes())
+    dst.write((words&65535).astype('<u2').tobytes())
+    flat_bits = (size-1).bit_length()
+    flat_size = 8+2*size+(words.size*flat_bits+7)//8+words.size*2
+    return words.size*4, dst.tell()-start, flat_size
 
 
 def pack(dst, t, ff_bits, ff_pairing, benchmark=False, diagnostic_fp32=False, full_group=False, head_fp32=False, float_activations=False):
     # Combined development ablation: compare full-group with the established
     # FP32-weight output head, preserving quantized head activation values.
     head_fp32 = head_fp32 or full_group
-    exact_sizes = {'fallbackRawBytes': 0, 'fallbackPackedBytes': 0}
+    exact_sizes = {'fallbackRawBytes': 0, 'fallbackPackedBytes': 0, 'fallbackFlatDictionaryBytes': 0}
 
     def tensor(name):
         return t.get_tensor(name)
@@ -113,9 +148,10 @@ def pack(dst, t, ff_bits, ff_pairing, benchmark=False, diagnostic_fp32=False, fu
             original = x if exact is None else exact
             raw = np.zeros((n, width), dtype='<f4')
             raw[:, :m] = original
-            raw_size, packed_size = exact_word_dictionary(dst, raw)
+            raw_size, packed_size, flat_size = exact_word_dictionary(dst, raw)
             exact_sizes['fallbackRawBytes'] += raw_size
             exact_sizes['fallbackPackedBytes'] += packed_size
+            exact_sizes['fallbackFlatDictionaryBytes'] += flat_size
 
     def matrix(name, bits=8, rows=None):
         if full_group and DEVELOPMENT_ABLATION == 'attention_fp32' and '.0.self_attention.' in name:
@@ -129,7 +165,7 @@ def pack(dst, t, ff_bits, ff_pairing, benchmark=False, diagnostic_fp32=False, fu
             matrix(f'{prefix}.{layer}.weight', rows=select, bits=32 if (head_fp32 and prefix == 'output_patch_embedding') or (full_group and DEVELOPMENT_ABLATION == 'input_fp32' and prefix == 'input_patch_embedding') else 8)
             vector(f'{prefix}.{layer}.bias', rows=select)
 
-    magic = b'C2FP32B1' if diagnostic_fp32 else b'C2DUAL02' if full_group else b'C2HEADF1' if head_fp32 else b'C2ACTF01' if float_activations else b'C2BENCH1' if benchmark else b'C2EDGE26'
+    magic = b'C2FP32B1' if diagnostic_fp32 else b'C2DUAL03' if full_group else b'C2HEADF1' if head_fp32 else b'C2ACTF01' if float_activations else b'C2BENCH1' if benchmark else b'C2EDGE26'
     dst.write(magic)
     embedding('input_patch_embedding')
     vector('shared.weight', 1)
@@ -171,7 +207,7 @@ def pack(dst, t, ff_bits, ff_pairing, benchmark=False, diagnostic_fp32=False, fu
     rows = [16 * q + t for q in indices for t in range(16)]
     embedding('output_patch_embedding', rows)
     if full_group:
-        assert 0 < exact_sizes['fallbackPackedBytes'] < exact_sizes['fallbackRawBytes'], 'Lossless sideplane encoding did not reduce storage'
+        assert 0 < exact_sizes['fallbackPackedBytes'] < exact_sizes['fallbackFlatDictionaryBytes'] < exact_sizes['fallbackRawBytes'], 'Canonical sideplane encoding did not reduce storage'
     return exact_sizes
 
 
@@ -208,13 +244,13 @@ def main():
             if os.path.exists(tmp):
                 os.unlink(tmp)
     metadata = {'key': f'chronos-2/{name}', 'sha256': digest, 'size': file.stat().st_size,
-                'checkpoint': LOCK['revision'], 'format': 'C2FP32B1' if args.diagnostic_fp32 else 'C2DUAL02' if args.full_group else 'C2HEADF1' if args.head_fp32 else 'C2ACTF01' if args.float_activations else 'C2BENCH1' if args.benchmark else 'C2EDGE26', 'ffBits': 16 if args.diagnostic_fp32 else args.ff_bits,
+                'checkpoint': LOCK['revision'], 'format': 'C2FP32B1' if args.diagnostic_fp32 else 'C2DUAL03' if args.full_group else 'C2HEADF1' if args.head_fp32 else 'C2ACTF01' if args.float_activations else 'C2BENCH1' if args.benchmark else 'C2EDGE26', 'ffBits': 16 if args.diagnostic_fp32 else args.ff_bits,
                 'ffPairing': 'original' if args.diagnostic_fp32 else args.ff_pairing,
                 'groupRank': 768 if args.diagnostic_fp32 or args.full_group else 192,
                 'developmentAblation': DEVELOPMENT_ABLATION if args.full_group else None,
                 'encoderScalePolicy': 'closed-form least-squares for fixed original INT8 codes' if args.full_group else 'max-absolute',
                 'shortContextPrecision': 'original FP32 for all history lengths1..16; native FP32 activations; original FF order' if args.full_group else None,
-                'fallbackStorage': 'lossless FP32 high-word dictionary + raw low words; on-demand decode; diagnostic only' if args.full_group else None,
+                'fallbackStorage': 'lossless canonical Huffman high words + raw low words; bounded row decode; diagnostic only' if args.full_group else None,
                 'outputWeightBits': 16 if args.diagnostic_fp32 else 32 if args.full_group or args.head_fp32 else 8}
     metadata.update(layout)
     generated = ROOT / 'worker/generated'

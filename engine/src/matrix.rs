@@ -40,22 +40,21 @@ pub(crate) struct Matrix {
 #[cfg(feature = "short-fp32")]
 struct ExactMatrix {
     dictionary: Vec<u16>,
-    bits: usize,
+    tree: Vec<[i32; 2]>,
+    offsets: Vec<usize>,
+    width: usize,
     indices_start: usize,
     low_start: usize,
 }
 
 #[cfg(feature = "short-fp32")]
 impl ExactMatrix {
-    fn read(r: &mut Reader, count: usize) -> Option<Self> {
-        let [bits, 0, 0, 0] = *r.take(4)? else {
+    fn read(r: &mut Reader, width: usize, rows: usize) -> Option<Self> {
+        let [maximum, 0, 0, 0] = *r.take(4)? else {
             return None;
         };
         let size = u32::from_le_bytes(r.take(4)?.try_into().ok()?) as usize;
-        if size == 0
-            || size > 65536
-            || usize::from(bits) != (usize::BITS - (size - 1).leading_zeros()) as usize
-        {
+        if size == 0 || size > 65536 || maximum > 32 {
             return None;
         }
         let dictionary = r
@@ -63,34 +62,97 @@ impl ExactMatrix {
             .chunks_exact(2)
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .collect();
+        let lengths = r.take(size)?.to_vec();
+        if lengths.iter().copied().max()? != maximum
+            || (size > 1 && lengths.contains(&0))
+            || (size == 1 && maximum != 0)
+        {
+            return None;
+        }
+        let mut tree = Vec::new();
+        if size > 1 {
+            tree.push([i32::MIN; 2]);
+            let mut order: Vec<usize> = (0..size).collect();
+            order.sort_by_key(|&i| (lengths[i], i));
+            let (mut code, mut previous) = (0u64, 0u8);
+            for i in order {
+                let length = lengths[i];
+                code <<= length - previous;
+                if code >= (1u64 << length) {
+                    return None;
+                }
+                let mut node = 0;
+                for depth in (0..length).rev() {
+                    let branch = ((code >> depth) & 1) as usize;
+                    let child = tree[node][branch];
+                    if depth == 0 {
+                        if child != i32::MIN {
+                            return None;
+                        }
+                        tree[node][branch] = -(i as i32) - 1;
+                    } else if child == i32::MIN {
+                        let next = tree.len();
+                        tree.push([i32::MIN; 2]);
+                        tree[node][branch] = next as i32;
+                        node = next;
+                    } else if child < 0 {
+                        return None;
+                    } else {
+                        node = child as usize;
+                    }
+                }
+                code += 1;
+                previous = length;
+            }
+            if tree.iter().any(|node| node.contains(&i32::MIN)) {
+                return None;
+            }
+        }
+        let offsets: Vec<usize> = r
+            .take((rows + 1) * 4)?
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+            .collect();
+        if offsets[0] != 0 || offsets.windows(2).any(|p| p[0] > p[1]) {
+            return None;
+        }
         let indices_start = r.pos;
-        r.take((count * usize::from(bits)).div_ceil(8))?;
+        r.take(*offsets.last()?)?;
         let low_start = r.pos;
-        r.take(count * 2)?;
+        r.take(width * rows * 2)?;
         Some(Self {
             dictionary,
-            bits: usize::from(bits),
+            tree,
+            offsets,
+            width,
             indices_start,
             low_start,
         })
     }
 
-    #[inline]
-    fn value(&self, bytes: &[u8], index: usize) -> f32 {
-        let code = if self.bits == 0 {
-            0
-        } else {
-            let bit = index * self.bits;
-            let pos = self.indices_start + bit / 8;
-            // The padded matrix contains at least32 words. Any excess bytes
-            // in this four-byte read lie safely in the following low plane;
-            // masking discards them. Reader validated both plane lengths.
-            let word = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            ((word >> (bit % 8)) & ((1u32 << self.bits) - 1)) as usize
-        };
-        let pos = self.low_start + 2 * index;
-        let low = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-        f32::from_bits((u32::from(self.dictionary[code]) << 16) | u32::from(low))
+    fn decode_row(&self, bytes: &[u8], row: usize, dst: &mut [f32]) {
+        let mut bit = self.offsets[row] * 8;
+        let end = self.offsets[row + 1] * 8;
+        for (j, value) in dst.iter_mut().enumerate() {
+            let mut code = 0;
+            if !self.tree.is_empty() {
+                let mut node = 0;
+                loop {
+                    assert!(bit < end, "Invalid exact-weight bitstream");
+                    let branch = ((bytes[self.indices_start + bit / 8] >> (bit % 8)) & 1) as usize;
+                    bit += 1;
+                    let child = self.tree[node][branch];
+                    if child < 0 {
+                        code = (-child - 1) as usize;
+                        break;
+                    }
+                    node = child as usize;
+                }
+            }
+            let pos = self.low_start + 2 * (row * self.width + j);
+            let low = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            *value = f32::from_bits((u32::from(self.dictionary[code]) << 16) | u32::from(low));
+        }
     }
 }
 
@@ -111,7 +173,7 @@ impl Matrix {
         r.take((if bits >= 16 { stride } else { 4 + stride }) * output)?;
         #[cfg(feature = "short-fp32")]
         let exact = if bits == 8 {
-            Some(ExactMatrix::read(r, input.next_multiple_of(32) * output)?)
+            Some(ExactMatrix::read(r, input.next_multiple_of(32), output)?)
         } else {
             None
         };
@@ -199,14 +261,11 @@ impl Matrix {
         let Some(exact) = &self.exact else {
             return false;
         };
-        let padded = self.input.next_multiple_of(32);
         // At most one decoded weight row (12KiB) is resident. Reuse it for
         // all tokens instead of decoding every weight again for each token.
         let mut decoded = vec![0.0; self.input];
         for i in 0..self.output {
-            for (j, weight) in decoded.iter_mut().enumerate() {
-                *weight = exact.value(bytes, i * padded + j);
-            }
+            exact.decode_row(bytes, i, &mut decoded);
             for (token, row) in x.chunks_exact(self.input).enumerate() {
                 let mut sum = f32x4_splat(0.0);
                 for j in (0..self.input).step_by(4) {
