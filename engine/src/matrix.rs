@@ -34,7 +34,64 @@ pub(crate) struct Matrix {
     #[cfg(feature = "float-matrices")]
     expanded: Option<Vec<u8>>,
     #[cfg(feature = "short-fp32")]
-    exact_start: Option<usize>,
+    exact: Option<ExactMatrix>,
+}
+
+#[cfg(feature = "short-fp32")]
+struct ExactMatrix {
+    dictionary: Vec<u16>,
+    bits: usize,
+    indices_start: usize,
+    low_start: usize,
+}
+
+#[cfg(feature = "short-fp32")]
+impl ExactMatrix {
+    fn read(r: &mut Reader, count: usize) -> Option<Self> {
+        let [bits, 0, 0, 0] = *r.take(4)? else {
+            return None;
+        };
+        let size = u32::from_le_bytes(r.take(4)?.try_into().ok()?) as usize;
+        if size == 0
+            || size > 65536
+            || usize::from(bits) != (usize::BITS - (size - 1).leading_zeros()) as usize
+        {
+            return None;
+        }
+        let dictionary = r
+            .take(size * 2)?
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let indices_start = r.pos;
+        r.take((count * usize::from(bits)).div_ceil(8))?;
+        let low_start = r.pos;
+        r.take(count * 2)?;
+        Some(Self {
+            dictionary,
+            bits: usize::from(bits),
+            indices_start,
+            low_start,
+        })
+    }
+
+    #[inline]
+    fn value(&self, bytes: &[u8], index: usize) -> f32 {
+        let code = if self.bits == 0 {
+            0
+        } else {
+            let bit = index * self.bits;
+            let pos = self.indices_start + bit / 8;
+            // The padded matrix contains at least32 words. Any excess bytes
+            // in this four-byte read lie safely in the following low plane;
+            // masking discards them. Reader validated both plane lengths.
+            let word = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+            ((word >> (bit % 8)) & ((1u32 << self.bits) - 1)) as usize
+        };
+        let pos = self.low_start + 2 * index;
+        let low = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+        f32::from_bits((u32::from(self.dictionary[code]) << 16) | u32::from(low))
+    }
 }
 
 const MAX_WIDTH: usize = 3072;
@@ -53,10 +110,8 @@ impl Matrix {
         let stride = input.next_multiple_of(32) * bits as usize / 8;
         r.take((if bits >= 16 { stride } else { 4 + stride }) * output)?;
         #[cfg(feature = "short-fp32")]
-        let exact_start = if bits == 8 {
-            let start = r.pos;
-            r.take(input.next_multiple_of(32) * output * 4)?;
-            Some(start)
+        let exact = if bits == 8 {
+            Some(ExactMatrix::read(r, input.next_multiple_of(32) * output)?)
         } else {
             None
         };
@@ -82,7 +137,7 @@ impl Matrix {
             #[cfg(feature = "float-matrices")]
             expanded,
             #[cfg(feature = "short-fp32")]
-            exact_start,
+            exact,
         })
     }
 
@@ -141,18 +196,35 @@ impl Matrix {
 
     #[cfg(feature = "short-fp32")]
     fn mul_exact(&self, bytes: &[u8], x: &[f32], y: &mut [f32]) -> bool {
-        let Some(start) = self.exact_start else {
+        let Some(exact) = &self.exact else {
             return false;
         };
-        let view = Self {
-            start,
-            bits: 32,
-            input: self.input,
-            output: self.output,
-            expanded: None,
-            exact_start: None,
-        };
-        view.mul_float(bytes, x, y);
+        let padded = self.input.next_multiple_of(32);
+        for (row, out) in x
+            .chunks_exact(self.input)
+            .zip(y.chunks_exact_mut(self.output))
+        {
+            for (i, dst) in out.iter_mut().enumerate() {
+                let mut sum = f32x4_splat(0.0);
+                for j in (0..self.input).step_by(4) {
+                    let base = i * padded + j;
+                    let w = f32x4(
+                        exact.value(bytes, base),
+                        exact.value(bytes, base + 1),
+                        exact.value(bytes, base + 2),
+                        exact.value(bytes, base + 3),
+                    );
+                    // SAFETY: j addresses four valid original input values.
+                    let input = unsafe { v128_load(row.as_ptr().add(j).cast()) };
+                    // Exactly the original FP32 lane accumulation order.
+                    sum = f32x4_add(sum, f32x4_mul(w, input));
+                }
+                *dst = f32x4_extract_lane::<0>(sum)
+                    + f32x4_extract_lane::<1>(sum)
+                    + f32x4_extract_lane::<2>(sum)
+                    + f32x4_extract_lane::<3>(sum);
+            }
+        }
         true
     }
 

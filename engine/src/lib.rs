@@ -197,7 +197,7 @@ impl Model {
         let magic = if cfg!(feature = "diagnostic-fp32") {
             b"C2FP32B1"
         } else if cfg!(feature = "full-group") {
-            b"C2DUAL01"
+            b"C2DUAL02"
         } else if cfg!(feature = "float-activations") {
             b"C2ACTF01"
         } else if cfg!(feature = "float-matrices") {

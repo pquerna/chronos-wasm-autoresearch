@@ -58,7 +58,7 @@ async function loadModel(module, artifact, env) {
   // A local FP32 diagnostic build is not a production/isolate-memory candidate.
   const artifactLimit = env.LOCAL_DIAGNOSTICS === '1' && artifact.format === 'C2FP32B1'
     ? 512 * 1024 * 1024
-    : env.LOCAL_DIAGNOSTICS === '1' && ['C2FULLG1', 'C2DUAL01'].includes(artifact.format)
+    : env.LOCAL_DIAGNOSTICS === '1' && ['C2FULLG1', 'C2DUAL01', 'C2DUAL02'].includes(artifact.format)
       ? 512 * 1024 * 1024 : MAX_ARTIFACT;
   if (!Number.isSafeInteger(artifact.size) || artifact.size < 8 || artifact.size > artifactLimit ||
       !/^[a-f0-9]{64}$/.test(artifact.sha256) || artifact.key !== `chronos-2/${artifact.sha256}.bin`) {
