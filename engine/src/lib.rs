@@ -1,4 +1,5 @@
-//! Chronos-2 for one fully observed series, without covariates. Architecture
+//! Specialized WebAssembly SIMD inference engine for univariate Amazon
+//! Chronos-2 (supports missing values, without covariates). Architecture
 //! derived from Amazon Chronos-2 (Apache-2.0); see model/lock.json.
 #[cfg(feature = "c2edge30")]
 mod c2edge30;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic C2EDGE26 exporter for the pinned checkpoint; no calibration data."""
+"""Deterministic weight exporter for pinned amazon/chronos-2; no calibration data."""
 import argparse
 import json
 import heapq
@@ -218,16 +218,16 @@ C2EDGE30_Q8_WO_LAYERS = frozenset((11,))
 
 
 def pack_c2edge30(dst, t):
-    """Zero-generality C2EDGE30 v2 exporter exclusively for amazon/chronos-2 (120M, 9 deciles).
+    """Specialized weight exporter for amazon/chronos-2 (120M, 9 native deciles).
 
-    Compile-time static byte layout (exact 87,995,536 B):
+    Compile-time static byte layout (exact 88,732,816 B):
       - Header (16 B): b'C2EDGE30' + version=2u32 + flags=0u32
       - input_patch_embedding: hidden FP32(3072x48) + bias, output FP16(768x3072) + bias, residual FP32(768x48) + bias
       - shared register vector: FP32(768)
       - 12 encoder blocks, each:
           time_norm FP32(768) + q Q6_G64 + k Q6_G64 + v Q8_G64 + o Q6_G64
-          group_norm FP32(768) + ov_diag FP32(768) + exact off-diagonal (O@V - diag) Q6_G64(768x768)
-          ff_norm FP32(768) + neuron-sorted wi (Q8_G64 on L0,1,11; Q6_G64 on L2..10) + neuron-sorted wo Q6_G64
+          group_norm FP32(768) + ov_diag FP32(768) + exact off-diagonal (O@V - diag) (Q8_G64 on L11; Q6_G64 on L0..10)
+          ff_norm FP32(768) + neuron-sorted wi (Q8_G64 on L0,1,11; Q6_G64 on L2..10) + neuron-sorted wo (Q8_G64 on L11; Q6_G64 on L0..10)
       - encoder.final_layer_norm: FP32(768)
       - output_patch_embedding (9 native deciles [2,4,6,8,10,12,14,16,18]):
           hidden FP16(3072x768) + bias, output FP32(144x3072) + bias, residual FP32(144x768) + bias
@@ -378,7 +378,7 @@ def main():
     parser.add_argument('--full-group', action='store_true', help='original full-rank V/O with otherwise unchanged INT8 matrices')
     parser.add_argument('--head-fp32', action='store_true', help='FP32 output embedding, rank192 INT8 encoder')
     parser.add_argument('--float-activations', action='store_true', help='unchanged INT8 weights, FP32 activation arithmetic')
-    parser.add_argument('--c2edge30', action='store_true', help='(default) RFC 0005 specialized 88.73 MB C2EDGE30 artifact (9 deciles, Q6/Q8 encoder, diag-split fused O@V, FP16 big I/O, FP32 boundary)')
+    parser.add_argument('--c2edge30', action='store_true', help='(default) specialized 88.73 MB C2EDGE30 artifact (9 deciles, Q6/Q8 encoder, diag-split fused O@V, FP16 big I/O, FP32 boundary)')
     parser.add_argument('--legacy-p0', action='store_true', help='build legacy P0 C2EDGE26 3-quantile artifact')
     args = parser.parse_args()
     legacy_flags = (args.legacy_p0, args.benchmark, args.diagnostic_fp32, args.full_group, args.head_fp32, args.float_activations)

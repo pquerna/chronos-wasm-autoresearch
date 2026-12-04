@@ -1,14 +1,14 @@
-//! C2EDGE30 v2: Zero-generality WebAssembly SIMD engine specialized exclusively
-//! for amazon/chronos-2 (120M, revision 29ec3766d36d6f73f0696f85560a422f50e8498c)
-//! within Cloudflare Workers' empirically verified 96 MB WASM safe envelope.
+//! Specialized WebAssembly SIMD128 inference engine for univariate Amazon
+//! Chronos-2 (120M, revision 29ec3766d36d6f73f0696f85560a422f50e8498c),
+//! designed to run resident inside Cloudflare Workers' 128 MiB isolate limit.
 //!
-//! Layout (87,995,536 bytes, compile-time static offsets, zero parser/Vec<Layer>):
+//! Static weight layout (88,732,816 bytes, compile-time offsets, zero parser):
 //!   - 4 tiny I/O boundary matrices: FP32 (unpadded 48 input width, 2.95 MB)
-//!   - 2 large I/O MLP matrices:     FP16 decoded on-the-fly in SIMD (9.44 MB)
-//!   - High-sensitivity encoder mats (all 12 v + L0,1,11 wi): Q8_G64 (14.60 MB)
-//!   - Remaining 69 encoder mats:    Split-plane Q6_G64 + exact O@V diag split + wo-sorted FFN (60.97 MB)
-//!   - All norms, biases, register:  FP32 slices read zero-copy from &[u8] (0.19 MB)
-//!   - 32-token micro-batched scratch + L2-tiled head-major 4-query SIMD attention (~6.5 MB)
+//!   - 2 large I/O MLP matrices:     IEEE FP16 decoded on-the-fly in SIMD (9.44 MB)
+//!   - 17 high-sensitivity encoder matrices (12× v, L0/L1/L11 wi, L11 ov/wo): Q8_G64 (15.33 MB)
+//!   - Remaining 67 encoder matrices: Split-plane Q6_G64 + exact O@V diag split + wo-sorted FFN (60.82 MB)
+//!   - All norms, biases, register, O@V diagonals: FP32 slices read zero-copy from &[u8] (0.19 MB)
+//!   - 32-token micro-batched scratch + L2-tiled head-major 4-query SIMD attention (~6.50 MB)
 
 use std::{arch::wasm32::*, cell::RefCell};
 

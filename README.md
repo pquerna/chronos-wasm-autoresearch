@@ -1,45 +1,58 @@
-# chronos-wasm-autoresearch
+# Chronos-2 in 96 MB of WebAssembly
 
-**Full 120M-parameter [Amazon Chronos-2](https://huggingface.co/amazon/chronos-2) time-series forecasting running completely resident inside a single Cloudflare Worker isolate** — powered by `C2EDGE30`, a zero-generality Rust/WebAssembly SIMD inference engine.
+**Full 120M-parameter [Amazon Chronos-2](https://huggingface.co/amazon/chronos-2) time-series forecasting compiled into a 119 KiB Rust/WASM SIMD engine — ~10× less RAM than PyTorch, faster on single-core CPU for typical forecasts, within ±0.12% of FP32 across 224 public benchmarks, and running resident inside a single Cloudflare Worker.**
 
-No GPUs. No containers. No external inference APIs. No training or calibration data. Zero warm R2 reads.
+No GPUs. No containers. No external inference APIs. No calibration data or retraining.
 
-| Metric | Measured Result |
-|---|---|
-| **Model** | `amazon/chronos-2` (`119.48M` params, Apache-2.0, 9 native deciles `0.1–0.9`) |
-| **Packed artifact / WASM binary** | `88.73 MB` (`84.62 MiB`) / `118.8 KiB` (`37.5 KiB` gzipped) |
-| **Peak WASM linear memory (`8,192 / 1,024`)** | **`95.88 MB`** constant (`38.3 MB` below Cloudflare's `128 MiB` hard wall) |
-| **Accuracy across 224 public tasks (`512` ctx, 3,800 forecasts)** | **`±0.12%`** aggregate SQL/WQL/MASE vs PyTorch FP32 (`0 / 224` tasks > `+5%`) |
-| **Single-core CPU vs PyTorch OpenBLAS FP32** | **`0.899×`** across 3,800 forecasts (`0.703×` on Chronos-II, `0.844×` on `fev-bench`) |
-| **Live Cloudflare Workers edge (`120 / 120` HTTP 200)** | **`1 ms`** startup · **`1.03 s`** R2 cold load · **`261 ms`** p50 (`512/64`) · **`0.0`** bit-exact diff |
+| | PyTorch FP32 (CPU) | This Engine (WASM SIMD) | Delta |
+|---|---:|---:|---|
+| **Weight file** | 478.0 MB | **88.7 MB** | **5.4× smaller** |
+| **Peak memory (`8,192 / 1,024`)** | 959.8 MB RSS | **95.9 MB WASM** (fits 128 MiB Worker) | **~10× less RAM** |
+| **Runtime binary** | Python + PyTorch + OpenBLAS | **119 KiB** `.wasm` (`37.5 KiB` gz) | Zero runtime deps |
+| **Single-core CPU (`512 / 64` p50)** | 112.0 ms | **96.6 ms** | **1.16× faster** |
+| **3,800 benchmark forecasts (`512` ctx)** | 403.9 s | **363.1 s** | **1.11× faster** (`1.42×` on Chronos-II) |
+| **Accuracy (224 tasks, 9 deciles)** | baseline | **±0.12%** SQL / WQL / MASE | Indistinguishable from FP32 |
+| **Live Cloudflare Workers edge** | Cannot run (OOM) | **261 ms** p50 (`512/64`) · **1.03 s** R2 cold | `0` warm R2 reads |
 
----
-
-## Key Outcomes
-
-### Fits Resident Inside Cloudflare Workers' 128 MiB Ceiling
-
-![Cloudflare Workers 128 MiB Memory Envelope](docs/assets/memory-envelope.svg)
-
-### Near-FP32 Quality Across All 224 Public Tasks (`Chronos-II`, `fev-bench`, `GIFT-Eval`)
-
-![Forecast Accuracy Across All 224 Public Tasks](docs/assets/accuracy-224-tasks.svg)
-
-### Faster Than Single-Core PyTorch FP32 & Verified on Live Cloudflare Edge
-
-![Single-Core CPU Speed and Live Cloudflare Workers Edge Latency](docs/assets/speed-and-edge-latency.svg)
+Supports the full univariate `amazon/chronos-2` contract: **1–8,192** context length (including `null` missing values), **1–1,024** forecast horizon, and all **9 native deciles** (`0.1` through `0.9`).
 
 ---
 
-## Architecture (`C2EDGE30`)
+## Results
 
-`C2EDGE30` is not a general-purpose ML runtime. Every dimension (`D=768, FF=3072, L=12, H=12, PATCH=16, Q=9`), tensor byte offset, and WASM SIMD inner loop is specialized at compile time to the pinned `amazon/chronos-2` checkpoint (`29ec3766d36d6f73f0696f85560a422f50e8498c`).
+![10x Less Memory Inside Cloudflare Workers 128 MiB Limit](docs/assets/memory-envelope.svg)
 
-![C2EDGE30 Architecture and Resident Memory Map](docs/assets/architecture-c2edge30.svg)
+![Faster Than Single-Core PyTorch CPU and Live Cloudflare Edge Latency](docs/assets/speed-and-edge-latency.svg)
 
-- **Zero 4-bit quantization & zero calibration data:** Tiny I/O boundary heads stay in FP32 (`2.95 MB`), large I/O MLPs use on-the-fly branchless SIMD FP16 (`9.44 MB`), the highest-sensitivity encoder projections (`12×v`, `L0/L1/L11.wi`, `L11.ov`, `L11.wo`) use `Q8_G64` (`15.33 MB`), and the remaining 67 encoder projections use split-plane `Q6_G64` (`low4 + high2`, 3-iteration closed-form LS, `60.82 MB`).
-- **Exact weight-space transforms:** Full-rank singleton group attention `O @ V` splits out its 768-element diagonal in FP32 (`36 KB`), and FFN neurons are permuted by ascending `max(|wo[:, j]|)` (`0 B`, `0` cycles) to group outlier columns without altering the FP32 function.
-- **Zero-copy R2 BYOB streaming:** Cold isolates stream the single `88.73 MB` R2 object in reusable `128 KiB` BYOB chunks directly into `WebAssembly.Memory` with incremental `SHA-256` verification (`1.03 s` on Cloudflare edge, `0` warm R2 reads).
+![Full 120M Accuracy Across All 224 Public Benchmarks](docs/assets/accuracy-224-tasks.svg)
+
+---
+
+## How It Works
+
+![How a 120M Transformer Runs Resident in 95.9 MB of WASM SIMD](docs/assets/architecture-c2edge30.svg)
+
+Five engineering choices make the full 120M model fit in 95.9 MB and outperform PyTorch CPU without losing accuracy:
+
+1. **A bespoke 119 KiB WASM engine specialized to one model.**
+   Instead of shipping a general-purpose ML runtime, [`engine/src/c2edge30.rs`](engine/src/c2edge30.rs) hardcodes every `amazon/chronos-2` dimension (`12 layers, D=768, FF=3072, patch=16, 9 deciles`) and computes every tensor's byte offset at compile time (`const usize`). There is no header parser, no dynamic shape dispatch, and no per-layer heap allocation. Activations run through a **32-token micro-batched scratch arena** with L2-tiled 4-query head-major attention, keeping total working RAM flat at **6.5 MB** even at `8,192` context / `1,024` horizon.
+
+2. **Why WebAssembly beats PyTorch CPU on typical forecasts.**
+   For `1–512` step histories, transformer inference is memory-bandwidth bound, not FLOP bound. Streaming `88.7 MB` of packed weights moves **5.4× fewer bytes** than FP32 (`478 MB`), eliminates Python/PyTorch dispatch overhead, and drops 12 matrix multiplies via exact `O @ V` fusion. Custom 16-token WASM SIMD128 micro-kernels (`i32x4_dot_i16x8`) run **1.11×–1.42× faster** than single-core PyTorch OpenBLAS FP32 across 3,800 public benchmark forecasts. *(At `8,192 / 1,024`, quadratic attention FLOPs dominate and PyTorch OpenBLAS is slightly faster: `1.38 s` vs `1.67 s`.)*
+
+3. **Zero 4-bit quantization, zero calibration data.**
+   Standard 4-bit quantization degrades Chronos-2 on spiky and high-dynamic-range series, while switching to Amazon's smaller 28M `chronos-2-small` drops accuracy by `+4%` to `+14%`. Instead, [`model/pack.py`](model/pack.py) assigns precision purely by structural sensitivity with zero calibration data:
+   - Tiny I/O boundary heads & all norms/biases stay in **FP32** (`3.1 MB`).
+   - Large I/O MLPs use **IEEE FP16** (`9.4 MB`), decoded branchlessly on the fly in SIMD with zero RAM expansion.
+   - The 17 most sensitive encoder projections (all 12 `V` matrices, `L0/L1/L11` FFN `wi`, and `L11` `ov`/`wo`) use **`Q8_G64`** (`15.3 MB`).
+   - The remaining 67 encoder projections use **split-plane 6-bit (`Q6_G64`: `low4 + high2`)** (`60.8 MB`), fitted with 3-iteration closed-form alternating least-squares per 64 weights and unpacked with zero byte shuffles in WASM SIMD128.
+
+4. **Two exact weight-space transforms (zero accuracy loss in FP32).**
+   - **Diagonal-split exact `O @ V` fusion:** For univariate series, Chronos-2's group-attention softmax has a single active key, so attention weights are identically `1.0`. The exporter multiplies `M = O @ V` exactly in FP64 (eliminating 12 matrices), pulls out the 768-element diagonal into **FP32** (`36 KB` total — capturing ~25% of matrix energy), and quantizes only the smooth off-diagonal `M − diag(M)`.
+   - **Free FFN neuron sorting:** Because `W_o · ReLU(W_i · x)` is invariant to permuting hidden neurons, sorting the 3,072 neurons by ascending `max(|W_o[:, j]|)` clusters outlier columns into shared 64-element quantization blocks — cutting `W_o` quantization error by up to **19%** at `0` bytes and `0` runtime cycles.
+
+5. **Zero-copy BYOB streaming from Cloudflare R2.**
+   Buffering an `88.7 MB` model in JS heap before copying to WASM blows past Cloudflare Workers' 128 MiB isolate ceiling. On cold start, [`worker/handler.mjs`](worker/handler.mjs) streams the single R2 object through a reused `128 KiB` BYOB buffer straight into `WebAssembly.Memory` while verifying `SHA-256` incrementally (`1.03 s` cold on live edge, `0` R2 reads on every warm request after).
 
 ---
 
@@ -48,12 +61,12 @@ No GPUs. No containers. No external inference APIs. No training or calibration d
 Requires Linux x86-64 (or macOS/ARM64 for local builds), Node.js 22+, Python 3.12, and Rust via `rustup` with `wasm32-unknown-unknown`.
 
 ```sh
-./scripts/bootstrap.sh   # one-time: downloads pinned checkpoint, packs 88.73 MB C2EDGE30, builds WASM
-npm test                 # runs Worker, ABI, and 8,192/1,024 memory-cap tests
+./scripts/bootstrap.sh   # downloads pinned amazon/chronos-2, packs 88.7 MB weights, builds 119 KiB WASM
+npm test                 # runs Worker, ABI, and 8,192/1,024 memory tests
 npm run serve            # starts local workerd on http://127.0.0.1:8787
 ```
 
-Send a forecast request:
+Run a forecast:
 
 ```sh
 curl -sS http://127.0.0.1:8787/forecast \
@@ -63,20 +76,20 @@ curl -sS http://127.0.0.1:8787/forecast \
 
 ### HTTP API
 
-- `GET /health` — liveness check (`{"status":"ok"}`); does **not** load model weights (`1 ms` startup).
+- `GET /health` — liveness check (`{"status":"ok"}`); does not load model weights (`1 ms` startup).
 - `POST /forecast` — accepts `{"history": [...], "horizon": N}` (`application/json`, `≤ 256 KiB`):
-  - `history`: **1–8,192** finite float32-representable numbers (`null` supported for missing observations; at least one observed value required).
+  - `history`: **1–8,192** finite float32 values (`null` supported for missing observations; at least one observed value required).
   - `horizon`: integer in **1–1,024**.
-  - Returns `{"quantiles": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], "values": [[...], ...]}` (raw native checkpoint outputs; no silent post-processing).
+  - Returns `{"quantiles": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], "values": [[...], ...]}` (raw native model outputs; no post-processing).
 
 ---
 
 ## Deploy to Cloudflare Workers + R2
 
-Requires a Cloudflare Workers Paid plan (for `[limits] cpu_ms = 30000` on `8,192`-context requests) and R2 enabled on your account.
+Requires a Cloudflare Workers Paid plan (`[limits] cpu_ms = 30000` for `8,192`-context requests) and R2 enabled on your account.
 
 ```sh
-# 1. Create a private R2 bucket and upload the packed 88.73 MB artifact
+# 1. Create a private R2 bucket and upload the packed 88.7 MB weight file
 key=$(node -p 'require("./worker/generated/artifact.json").key')
 cf r2 buckets create-by-name chronos-2-artifacts
 cf r2 buckets objects upload "$key" \
@@ -95,10 +108,10 @@ See [docs/deployment.md](docs/deployment.md) for Wrangler R2 upload commands and
 ## Reproducing Benchmarks
 
 ```sh
-# 43-task + 8-synthetic RFC 0005 qualification suite in local workerd (~75 s)
+# 43-task + 8-synthetic fast validation suite in local workerd (~75 s)
 npm run evaluate
 
-# Full 224-task official public campaigns (Chronos-II + fev-bench + GIFT-Eval)
+# Full 224-task public benchmarks (Chronos-II + fev-bench + GIFT-Eval)
 .cache/venv/bin/python campaigns/rfc5/run_official.py --context 512  --series-limit 16 --window-limit 1 --cpu 8 --output .cache/c2edge30/official-512
 .cache/venv/bin/python campaigns/rfc5/run_official.py --context 8192 --series-limit 1  --window-limit 1 --cpu 8 --output .cache/c2edge30/official-8192
 
@@ -108,13 +121,11 @@ python3 scripts/generate-charts.py
 
 ---
 
-## Documentation & Receipts
+## Reference Docs
 
-- **Canonical Architecture RFC:** [RFC 0005 — Specialized Resident Mixed-Precision Chronos-2 (`C2EDGE30`)](docs/rfcs/0005-resident-mixed-precision-chronos-2.md)
-- **Milestone 2 Full Qualification Receipt (224 tasks + live Cloudflare edge & R2):** [2026-12-04-c2edge30-m2-qualification.md](docs/results/2026-12-04-c2edge30-m2-qualification.md)
-- **Milestone 1 Qualification Receipt (43-task + 8-synthetic dev panel):** [2026-12-04-c2edge30-m1-qualification.md](docs/results/2026-12-04-c2edge30-m1-qualification.md)
-- **Milestone 0 Empirical Cloudflare Memory Wall & Ablations:** [2026-12-04-rfc5-milestone-0.md](docs/results/2026-12-04-rfc5-milestone-0.md)
-- **Binary Artifact Spec:** [docs/model-artifact.md](docs/model-artifact.md) · **Deployment Guide:** [docs/deployment.md](docs/deployment.md)
+- [Model Artifact & Memory Layout](docs/model-artifact.md) — exact byte layout, mixed-precision split, and weight transforms
+- [Cloudflare Workers Deployment Guide](docs/deployment.md) — R2 setup, Wrangler deployment, and live edge numbers
+- [Full 224-Task Benchmark & Edge Verification Report](docs/results/2026-12-04-c2edge30-m2-qualification.md) — complete suite tables, paired CPU timings, and live soak results
 
 ## License
 

@@ -1,7 +1,7 @@
 {
   "name": "chronos-wasm-autoresearch",
   "version": "1.0.0",
-  "description": "Zero-generality WebAssembly SIMD inference engine (C2EDGE30) running 120M-parameter Amazon Chronos-2 resident inside Cloudflare Workers.",
+  "description": "Specialized 119 KiB WebAssembly SIMD inference engine running 120M-parameter Amazon Chronos-2 resident in 95.9 MB inside Cloudflare Workers.",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",

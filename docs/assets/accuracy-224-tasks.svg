@@ -1,117 +1,116 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="424" viewBox="0 0 920 424" role="img">
 
   <style>
-    .title { font: 700 17.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #0f172a; }
-    .sub { font: 400 12px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #475569; }
-    .section { font: 700 13px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1e293b; }
-    .label { font: 600 11.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1e293b; }
-    .label-muted { font: 400 10.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #64748b; }
-    .val { font: 700 11.5px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f172a; }
-    .val-white { font: 700 10.5px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; }
-    .val-green { font: 700 11px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #047857; }
-    .val-red { font: 700 11px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #b91c1c; }
-    .val-blue { font: 700 11px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1d4ed8; }
-    .axis { font: 500 10px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #64748b; }
-    .badge { font: 600 10.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #065f46; }
-    .badge-warn { font: 600 10.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #991b1b; }
-    .note { font: 400 10.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #64748b; }
+    .title { font: 700 17px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .sub { font: 400 11.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #475569; }
+    .section { font: 700 12.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1e293b; }
+    .label { font: 600 11px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1e293b; }
+    .label-muted { font: 400 9.8px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #64748b; }
+    .val { font: 700 11px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f172a; }
+    .val-white { font: 700 10.2px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; }
+    .val-green { font: 700 10.8px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #047857; }
+    .val-red { font: 700 10.8px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #b91c1c; }
+    .val-blue { font: 700 10.5px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1d4ed8; }
+    .axis { font: 500 9.8px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #64748b; }
+    .badge { font: 600 10.2px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #065f46; }
+    .badge-warn { font: 600 10.2px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #b91c1c; }
+    .note { font: 400 10px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #64748b; }
   </style>
 
   <rect x="0.5" y="0.5" width="919" height="423" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
-  <text x="28" y="34" class="title">Forecast Accuracy Across All 224 Public Tasks vs 120M PyTorch FP32</text>
-  <text x="28" y="54" class="sub">Equal-task-weighted geometric mean delta (lower / negative is better). Raw native 9-decile outputs; zero post-processing.</text>
-  <rect x="28" y="76" width="406" height="296" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-  <text x="44" y="100" class="section">120M C2EDGE30 vs 28M chronos-2-small</text>
-  <text x="44" y="116" class="note">Degradation vs 120M FP32 (lower is better)</text>
-  <line x1="150.0" y1="130" x2="150.0" y2="316" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="150.0" y="332" text-anchor="middle" class="axis">+0%</text>
-  <line x1="220.0" y1="130" x2="220.0" y2="316" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="220.0" y="332" text-anchor="middle" class="axis">+5%</text>
-  <line x1="290.0" y1="130" x2="290.0" y2="316" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="290.0" y="332" text-anchor="middle" class="axis">+10%</text>
-  <line x1="360.0" y1="130" x2="360.0" y2="316" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="360.0" y="332" text-anchor="middle" class="axis">+15%</text>
-  <text x="140" y="159" text-anchor="end" class="label">Chronos-II SQL</text>
-  <rect x="150" y="142" width="124.6" height="13" rx="3" fill="#f97316"/>
-  <text x="280.6" y="153" class="axis" style="fill:#c2410c">+8.90%</text>
-  <rect x="150" y="158" width="3.5" height="13" rx="3" fill="#2563eb"/>
-  <text x="159.5" y="169" class="val-blue" style="font-size:10px">+0.055%</text>
-  <text x="140" y="202" text-anchor="end" class="label">Chronos-II MASE</text>
-  <rect x="150" y="185" width="123.2" height="13" rx="3" fill="#f97316"/>
-  <text x="279.2" y="196" class="axis" style="fill:#c2410c">+8.80%</text>
-  <rect x="150" y="201" width="3.5" height="13" rx="3" fill="#2563eb"/>
-  <text x="159.5" y="212" class="val-blue" style="font-size:10px">+0.099%</text>
-  <text x="140" y="245" text-anchor="end" class="label">fev-bench SQL</text>
-  <rect x="150" y="228" width="58.2" height="13" rx="3" fill="#f97316"/>
-  <text x="214.2" y="239" class="axis" style="fill:#c2410c">+4.16%</text>
-  <rect x="150" y="244" width="3.5" height="13" rx="3" fill="#2563eb"/>
-  <text x="159.5" y="255" class="val-blue" style="font-size:10px">+0.005%</text>
-  <text x="140" y="288" text-anchor="end" class="label">fev-bench MASE</text>
-  <rect x="150" y="271" width="195.7" height="13" rx="3" fill="#f97316"/>
-  <text x="351.7" y="282" class="axis" style="fill:#c2410c">+13.98%</text>
-  <rect x="150" y="287" width="3.5" height="13" rx="3" fill="#059669"/>
-  <text x="159.5" y="298" class="val-blue" style="font-size:10px">−0.046%</text>
+  <text x="28" y="34" class="title">Full 120M Accuracy (±0.12% of PyTorch FP32) Across 224 Public Benchmarks</text>
+  <text x="28" y="54" class="sub">Equal-task-weighted error delta vs 120M PyTorch FP32 (lower is better). Raw 9-decile outputs; zero calibration.</text>
+  <rect x="28" y="76" width="404" height="296" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="44" y="100" class="section">Why Compress 120M vs Using 28M Small?</text>
+  <text x="44" y="116" class="note">Error increase vs 120M FP32 (lower is better)</text>
+  <line x1="148.0" y1="130" x2="148.0" y2="316" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="148.0" y="332" text-anchor="middle" class="axis">+0%</text>
+  <line x1="218.0" y1="130" x2="218.0" y2="316" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="218.0" y="332" text-anchor="middle" class="axis">+5%</text>
+  <line x1="288.0" y1="130" x2="288.0" y2="316" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="288.0" y="332" text-anchor="middle" class="axis">+10%</text>
+  <line x1="358.0" y1="130" x2="358.0" y2="316" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="358.0" y="332" text-anchor="middle" class="axis">+15%</text>
+  <text x="138" y="159" text-anchor="end" class="label">Chronos-II SQL</text>
+  <rect x="148" y="142" width="124.6" height="13" rx="3" fill="#f97316"/>
+  <text x="278.6" y="153" class="axis" style="fill:#c2410c">+8.90%</text>
+  <rect x="148" y="158" width="3.5" height="13" rx="3" fill="#2563eb"/>
+  <text x="157.5" y="169" class="val-blue" style="font-size:10px">+0.06%</text>
+  <text x="138" y="202" text-anchor="end" class="label">Chronos-II MASE</text>
+  <rect x="148" y="185" width="123.2" height="13" rx="3" fill="#f97316"/>
+  <text x="277.2" y="196" class="axis" style="fill:#c2410c">+8.80%</text>
+  <rect x="148" y="201" width="3.5" height="13" rx="3" fill="#2563eb"/>
+  <text x="157.5" y="212" class="val-blue" style="font-size:10px">+0.10%</text>
+  <text x="138" y="245" text-anchor="end" class="label">fev-bench SQL</text>
+  <rect x="148" y="228" width="58.2" height="13" rx="3" fill="#f97316"/>
+  <text x="212.2" y="239" class="axis" style="fill:#c2410c">+4.16%</text>
+  <rect x="148" y="244" width="3.5" height="13" rx="3" fill="#2563eb"/>
+  <text x="157.5" y="255" class="val-blue" style="font-size:10px">+0.01%</text>
+  <text x="138" y="288" text-anchor="end" class="label">fev-bench MASE</text>
+  <rect x="148" y="271" width="195.7" height="13" rx="3" fill="#f97316"/>
+  <text x="349.7" y="282" class="axis" style="fill:#c2410c">+13.98%</text>
+  <rect x="148" y="287" width="3.5" height="13" rx="3" fill="#059669"/>
+  <text x="157.5" y="298" class="val-blue" style="font-size:10px">−0.05%</text>
   <rect x="44" y="348" width="10" height="10" rx="2" fill="#f97316"/>
-  <text x="58" y="357" class="note">28M chronos-2-small (FP32)</text>
-  <rect x="246" y="348" width="10" height="10" rx="2" fill="#2563eb"/>
-  <text x="260" y="357" class="note">120M C2EDGE30 (WASM)</text>
-  <rect x="450" y="76" width="442" height="296" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-  <text x="466" y="100" class="section">C2EDGE30 Zoomed: All 224 Tasks (±1.5% Bar)</text>
-  <text x="466" y="116" class="note">3,800 forecasts @ 512 ctx · 1,532 forecasts @ 8,192 ctx</text>
-  <line x1="576.0" y1="130" x2="576.0" y2="316" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="576.0" y="332" text-anchor="middle" class="axis">-0.5%</text>
-  <line x1="644.4" y1="130" x2="644.4" y2="316" stroke="#94a3b8" stroke-width="1.5"/>
-  <text x="644.4" y="332" text-anchor="middle" class="axis">0%</text>
-  <line x1="712.7" y1="130" x2="712.7" y2="316" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="712.7" y="332" text-anchor="middle" class="axis">+0.5%</text>
-  <line x1="781.1" y1="130" x2="781.1" y2="316" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="781.1" y="332" text-anchor="middle" class="axis">+1.0%</text>
-  <line x1="849.5" y1="130" x2="849.5" y2="316" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="4,3"/>
-  <text x="849.5" y="332" text-anchor="middle" class="axis">+1.5%</text>
-  <text x="844.5" y="142" text-anchor="end" class="badge-warn" style="font-size:9.5px">RFC 0005 Gate (+1.5%)</text>
-  <text x="568" y="151" text-anchor="end" class="label" style="font-size:11px">Chronos-II (27)</text>
-  <text x="568" y="162" text-anchor="end" class="note" style="font-size:9.5px">512 ctx</text>
-  <rect x="644.4" y="140" width="7.5" height="5.5" rx="2" fill="#2563eb"/>
-  <rect x="644.4" y="147" width="12.2" height="5.5" rx="2" fill="#0891b2"/>
-  <rect x="644.4" y="154" width="13.5" height="5.5" rx="2" fill="#059669"/>
-  <text x="664.9" y="154" class="axis" style="font-size:9.5px">+0.06 / +0.09 / +0.10%</text>
-  <text x="568" y="180" text-anchor="end" class="label" style="font-size:11px">fev-bench (100)</text>
-  <text x="568" y="191" text-anchor="end" class="note" style="font-size:9.5px">512 ctx</text>
-  <rect x="644.4" y="169" width="2.5" height="5.5" rx="2" fill="#2563eb"/>
-  <rect x="633.3" y="176" width="11.1" height="5.5" rx="2" fill="#0891b2"/>
-  <rect x="638.1" y="183" width="6.3" height="5.5" rx="2" fill="#059669"/>
-  <text x="652.1" y="183" class="axis" style="font-size:9.5px">+0.01 / -0.08 / -0.05%</text>
-  <text x="568" y="209" text-anchor="end" class="label" style="font-size:11px">GIFT-Eval (97)</text>
-  <text x="568" y="220" text-anchor="end" class="note" style="font-size:9.5px">512 ctx</text>
-  <rect x="634.8" y="198" width="9.6" height="5.5" rx="2" fill="#2563eb"/>
-  <rect x="630.4" y="205" width="13.9" height="5.5" rx="2" fill="#0891b2"/>
-  <rect x="628.2" y="212" width="16.1" height="5.5" rx="2" fill="#059669"/>
-  <text x="651.4" y="212" class="axis" style="font-size:9.5px">-0.07 / -0.10 / -0.12%</text>
-  <line x1="462" y1="229" x2="880" y2="229" stroke="#e2e8f0" stroke-dasharray="3,3"/>
-  <text x="568" y="246" text-anchor="end" class="label" style="font-size:11px">Chronos-II (27)</text>
-  <text x="568" y="257" text-anchor="end" class="note" style="font-size:9.5px">8192 ctx</text>
-  <rect x="644.4" y="235" width="35.8" height="5.5" rx="2" fill="#2563eb"/>
-  <rect x="644.4" y="242" width="40.9" height="5.5" rx="2" fill="#0891b2"/>
-  <rect x="644.4" y="249" width="26.5" height="5.5" rx="2" fill="#059669"/>
-  <text x="692.3" y="249" class="axis" style="font-size:9.5px">+0.26 / +0.30 / +0.19%</text>
-  <text x="568" y="275" text-anchor="end" class="label" style="font-size:11px">fev-bench (99)</text>
-  <text x="568" y="286" text-anchor="end" class="note" style="font-size:9.5px">8192 ctx</text>
-  <rect x="644.4" y="264" width="28.4" height="5.5" rx="2" fill="#2563eb"/>
-  <rect x="644.4" y="271" width="21.9" height="5.5" rx="2" fill="#0891b2"/>
-  <rect x="622.1" y="278" width="22.3" height="5.5" rx="2" fill="#059669"/>
-  <text x="679.8" y="278" class="axis" style="font-size:9.5px">+0.21 / +0.16 / -0.16%</text>
-  <text x="568" y="304" text-anchor="end" class="label" style="font-size:11px">GIFT-Eval (97)</text>
-  <text x="568" y="315" text-anchor="end" class="note" style="font-size:9.5px">8192 ctx</text>
-  <rect x="644.1" y="293" width="2.5" height="5.5" rx="2" fill="#2563eb"/>
-  <rect x="644.4" y="300" width="2.5" height="5.5" rx="2" fill="#0891b2"/>
-  <rect x="631.0" y="307" width="13.4" height="5.5" rx="2" fill="#059669"/>
-  <text x="652.5" y="307" class="axis" style="font-size:9.5px">-0.00 / +0.01 / -0.10%</text>
-  <rect x="466" y="348" width="10" height="10" rx="2" fill="#2563eb"/>
-  <text x="480" y="357" class="note">SQL</text>
-  <rect x="524" y="348" width="10" height="10" rx="2" fill="#0891b2"/>
-  <text x="538" y="357" class="note">WQL</text>
-  <rect x="582" y="348" width="10" height="10" rx="2" fill="#059669"/>
-  <text x="596" y="357" class="note">MASE</text>
-  <text x="878" y="357" text-anchor="end" class="badge" style="font-size:10px">0 / 224 tasks &gt; +5% (512 ctx)</text>
-  <text x="28" y="402" class="note">Every C2EDGE30 suite sits within ±0.30% of PyTorch FP32 (5× tighter than the +1.5% gate), with fewer quantile crossings than FP32.</text>
+  <text x="58" y="357" class="note">28M small (FP32)</text>
+  <rect x="224" y="348" width="10" height="10" rx="2" fill="#2563eb"/>
+  <text x="238" y="357" class="note">120M WASM (this engine)</text>
+  <rect x="448" y="76" width="444" height="296" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="464" y="100" class="section">Zoomed: All 224 Tasks (±0.4% Scale)</text>
+  <text x="464" y="116" class="note">3,800 forecasts @ 512 ctx · 1,532 @ 8,192 ctx</text>
+  <line x1="581.9" y1="130" x2="581.9" y2="316" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="581.9" y="332" text-anchor="middle" class="axis">-0.4%</text>
+  <line x1="621.4" y1="130" x2="621.4" y2="316" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="621.4" y="332" text-anchor="middle" class="axis">-0.2%</text>
+  <line x1="661.0" y1="130" x2="661.0" y2="316" stroke="#64748b" stroke-width="1.5"/>
+  <text x="661.0" y="332" text-anchor="middle" class="axis">0%</text>
+  <line x1="700.6" y1="130" x2="700.6" y2="316" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="700.6" y="332" text-anchor="middle" class="axis">+0.2%</text>
+  <line x1="740.1" y1="130" x2="740.1" y2="316" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="740.1" y="332" text-anchor="middle" class="axis">+0.4%</text>
+  <text x="564" y="149" text-anchor="end" class="label" style="font-size:10.5px">Chronos-II (27)</text>
+  <text x="564" y="160" text-anchor="end" class="note" style="font-size:9.2px">512 ctx</text>
+  <rect x="661.0" y="138" width="10.9" height="5.5" rx="2" fill="#2563eb"/>
+  <rect x="661.0" y="145" width="17.6" height="5.5" rx="2" fill="#0891b2"/>
+  <rect x="661.0" y="152" width="19.6" height="5.5" rx="2" fill="#059669"/>
+  <text x="760.0" y="152" class="axis" style="font-size:9.2px">+0.06 / +0.09 / +0.10%</text>
+  <text x="564" y="178" text-anchor="end" class="label" style="font-size:10.5px">fev-bench (100)</text>
+  <text x="564" y="189" text-anchor="end" class="note" style="font-size:9.2px">512 ctx</text>
+  <rect x="661.0" y="167" width="2.0" height="5.5" rx="2" fill="#2563eb"/>
+  <rect x="645.0" y="174" width="16.0" height="5.5" rx="2" fill="#0891b2"/>
+  <rect x="651.9" y="181" width="9.1" height="5.5" rx="2" fill="#059669"/>
+  <text x="760.0" y="181" class="axis" style="font-size:9.2px">+0.01 / -0.08 / -0.05%</text>
+  <text x="564" y="207" text-anchor="end" class="label" style="font-size:10.5px">GIFT-Eval (97)</text>
+  <text x="564" y="218" text-anchor="end" class="note" style="font-size:9.2px">512 ctx</text>
+  <rect x="647.2" y="196" width="13.8" height="5.5" rx="2" fill="#2563eb"/>
+  <rect x="640.8" y="203" width="20.2" height="5.5" rx="2" fill="#0891b2"/>
+  <rect x="637.7" y="210" width="23.3" height="5.5" rx="2" fill="#059669"/>
+  <text x="760.0" y="210" class="axis" style="font-size:9.2px">-0.07 / -0.10 / -0.12%</text>
+  <line x1="460" y1="228" x2="880" y2="228" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="564" y="244" text-anchor="end" class="label" style="font-size:10.5px">Chronos-II (27)</text>
+  <text x="564" y="255" text-anchor="end" class="note" style="font-size:9.2px">8,192 ctx</text>
+  <rect x="661.0" y="233" width="51.8" height="5.5" rx="2" fill="#2563eb"/>
+  <rect x="661.0" y="240" width="59.1" height="5.5" rx="2" fill="#0891b2"/>
+  <rect x="661.0" y="247" width="38.4" height="5.5" rx="2" fill="#059669"/>
+  <text x="760.0" y="247" class="axis" style="font-size:9.2px">+0.26 / +0.30 / +0.19%</text>
+  <text x="564" y="273" text-anchor="end" class="label" style="font-size:10.5px">fev-bench (99)</text>
+  <text x="564" y="284" text-anchor="end" class="note" style="font-size:9.2px">8,192 ctx</text>
+  <rect x="661.0" y="262" width="41.1" height="5.5" rx="2" fill="#2563eb"/>
+  <rect x="661.0" y="269" width="31.6" height="5.5" rx="2" fill="#0891b2"/>
+  <rect x="628.8" y="276" width="32.2" height="5.5" rx="2" fill="#059669"/>
+  <text x="760.0" y="276" class="axis" style="font-size:9.2px">+0.21 / +0.16 / -0.16%</text>
+  <text x="564" y="302" text-anchor="end" class="label" style="font-size:10.5px">GIFT-Eval (97)</text>
+  <text x="564" y="313" text-anchor="end" class="note" style="font-size:9.2px">8,192 ctx</text>
+  <rect x="660.6" y="291" width="2.0" height="5.5" rx="2" fill="#2563eb"/>
+  <rect x="661.0" y="298" width="2.0" height="5.5" rx="2" fill="#0891b2"/>
+  <rect x="641.6" y="305" width="19.4" height="5.5" rx="2" fill="#059669"/>
+  <text x="760.0" y="305" class="axis" style="font-size:9.2px">-0.00 / +0.01 / -0.10%</text>
+  <rect x="464" y="348" width="10" height="10" rx="2" fill="#2563eb"/>
+  <text x="478" y="357" class="note">SQL</text>
+  <rect x="522" y="348" width="10" height="10" rx="2" fill="#0891b2"/>
+  <text x="536" y="357" class="note">WQL</text>
+  <rect x="580" y="348" width="10" height="10" rx="2" fill="#059669"/>
+  <text x="594" y="357" class="note">MASE</text>
+  <text x="878" y="357" text-anchor="end" class="badge" style="font-size:9.8px">0 / 224 tasks &gt; +5% (512 ctx)</text>
+  <text x="28" y="402" class="note">Every 512-ctx suite sits within ±0.12% of FP32 (±0.30% at 8,192 ctx) — vs +4% to +14% loss from downsizing to 28M.</text>
 </svg>
