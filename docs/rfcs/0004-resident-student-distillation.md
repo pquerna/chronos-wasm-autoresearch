@@ -1,6 +1,6 @@
 # RFC 0004: A resident, distilled forecasting student for Workers
 
-**Status:** Specific proposed training/deployment plan; not an implemented or trained model. Approve and freeze this protocol before training. No deployment, paid training run or promotion is authorized by this document.
+**Status:** Superseded by [RFC 0005: canonical resident mixed-precision Chronos-2 WASM engine](0005-resident-mixed-precision-chronos-2.md). Retained as a design record only; do not activate or launch paid from-scratch student training under this proposal.
 
 **Replaces:** RFC 0003's per-forecast layer-streaming proposal. **Preserves:** the released model, historical results and RFC2's immutable evaluation records.
 

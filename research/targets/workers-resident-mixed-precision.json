@@ -1,0 +1,109 @@
+{
+  "version": 4,
+  "name": "C2EDGE30: specialized single-model resident mixed-precision Chronos-2 (120M) for Cloudflare Workers",
+  "status": "m2_qualified_live_edge_and_224_task_verified",
+  "rfc": "docs/rfcs/0005-resident-mixed-precision-chronos-2.md",
+  "m0_receipt": "docs/results/2026-12-04-rfc5-milestone-0.md",
+  "m1_receipt": "docs/results/2026-12-04-c2edge30-m1-qualification.md",
+  "m2_receipt": "docs/results/2026-12-04-c2edge30-m2-qualification.md",
+  "supersedes": [
+    "research/targets/workers-resident-student.json",
+    "research/targets/workers-memory-quality.json"
+  ],
+  "preserves": {
+    "production_release_commit": "199bc16",
+    "production_artifact_format": "C2EDGE26",
+    "rfc2_immutable_receipts": true
+  },
+  "model": {
+    "repository": "amazon/chronos-2",
+    "revision": "29ec3766d36d6f73f0696f85560a422f50e8498c",
+    "license": "Apache-2.0",
+    "single_model_compile_time_specialized": true,
+    "d_model": 768,
+    "d_ff": 3072,
+    "num_layers": 12,
+    "num_heads": 12,
+    "head_dim": 64,
+    "patch_size": 16,
+    "quantiles": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+    "full_checkpoint_parameters": 119477664,
+    "active_singleton_9q_fused_ov_parameters": 97505568
+  },
+  "engine": {
+    "format_magic": "C2EDGE30",
+    "compile_time_static_offsets": true,
+    "runtime_model_config": false,
+    "runtime_dtype_dispatch": false,
+    "artifact_bytes": 88732816,
+    "artifact_sha256": "815ae63a963562e877a8a8b991e957310695f00a4b59dae698b429c70fc5cf9d",
+    "wasm_bytes": 118840,
+    "wasm_sha256": "5351ea8e92b34b2d577503483aedaf844fa16d181a9027a187807052326f31dd",
+    "measured_max_wasm_linear_bytes_8192_1024": 95879168,
+    "tensor_specialization": {
+      "tiny_io_boundaries": "Fp32Matrix<IN,OUT> (2.95 MB; exact unpadded 48 input width)",
+      "large_io_mlps": "Fp16Matrix<IN,OUT> (9.44 MB; branchless on-the-fly SIMD f16->f32, zero resident FP32 expansion)",
+      "high_sensitivity_encoder_matrices": "Q8G64Matrix<IN,OUT> (all 12 time_attn.v + L0,L1,L11 ffn.wi + L11.ov + L11.wo)",
+      "remaining_67_encoder_matrices": "Q6G64Matrix<IN,OUT> (symmetric signed 6-bit [-31..+31], split-plane f16 scale + 32B low4 + 16B high2 = 50B/group, 3-iter alternating LS, exact diag-split fused O@V, wo-col-max sorted FFN neurons, unfolded FP32 norms, 16-token SIMD hsum4_i32x4)"
+    },
+    "token_local_microbatch_tile": 32,
+    "attention_layout": "compacted_active_key_head_major_12xTx64_4query_batched_zero_spill_simd_fast_exp",
+    "tiled_8192_scratch_target_bytes": 6500000
+  },
+  "supported_profiles": [
+    {"name": "short", "context": [1, 512], "horizon": [1, 64]},
+    {"name": "extended_horizon", "context": [1, 512], "horizon": [1, 1024]},
+    {"name": "long", "context": [1, 8192], "horizon": [1, 1024]}
+  ],
+  "memory_and_serving": {
+    "provider_isolate_ceiling_bytes": 134217728,
+    "empirical_m0_hard_wasm_wall_bytes": 134217728,
+    "empirical_m0_soaked_wasm_safe_cap_bytes": 96000000,
+    "wasm_hard_cap_bytes": 96000000,
+    "model_instances_per_isolate": 1,
+    "active_forecasts_per_isolate": 1,
+    "bounded_admission_queue": true,
+    "initial_load": "lazy once-per-isolate R2 BYOB 128KiB streaming into reserve_weights(ARTIFACT_BYTES) + incremental SHA-256; zero full JS copy",
+    "warm_r2_reads": 0,
+    "warm_teacher_or_external_calls": 0,
+    "resident_js_heap_retention_bytes": 0,
+    "dual_precision_fallback_sideplanes": false
+  },
+  "evaluation_protocol": {
+    "prospective_reset": true,
+    "do_not_retroactively_reclassify_rfc2": true,
+    "predictive_quality_vs_120m_fp32": {
+      "metrics": ["SQL", "WQL", "MASE"],
+      "gate_each_suite_and_profile_separately": true,
+      "suite_degradation_goal_percent": 1.0,
+      "suite_degradation_hard_percent": 1.5,
+      "task_degradation_hard_percent": 5.0,
+      "additional_p10_p90_coverage_error_pp_max": 2.0
+    },
+    "quantization_fidelity_vs_120m_fp32": {
+      "asinh_space_mean_abs_max": 0.05,
+      "asinh_space_worst_abs_max": 0.25,
+      "scale_floored_output_denominator": "max(history_std_or_1e-5, 0.05 * abs(y_fp32 - history_loc))",
+      "scale_floored_mean_max": 0.20,
+      "scale_floored_worst_max": 1.0,
+      "raw_excess_crossing_suite_pp_max": 0.25,
+      "raw_excess_crossing_task_pp_max": 1.0,
+      "raw_excess_crossing_severity_floor": "max(1e-6, 10 * fp32_wasm_vs_torch_severity_delta)",
+      "report_legacy_unfloored_diagnostics": true
+    },
+    "m0_calibration_free_uniform_q6_84_42mb_results": {
+      "chronos_benchmark_ii": {"SQL_pct": -0.384, "WQL_pct": -0.194, "MASE_pct": -0.970, "worst_task_pct": 1.98, "add_cov_pp": -0.46},
+      "fev_bench": {"SQL_pct": 0.203, "WQL_pct": 0.467, "MASE_pct": 0.336, "worst_task_pct": 2.24, "add_cov_pp": -0.22},
+      "gift_eval": {"SQL_pct": -0.039, "WQL_pct": 0.087, "MASE_pct": -0.075, "worst_task_pct": 0.99, "add_cov_pp": 0.43},
+      "synthetic_8_cases_all_passed": true,
+      "synthetic_zero_1_1_asinh_max": 0.01286,
+      "synthetic_constant_16_7_asinh_max": 0.0
+    }
+  },
+  "stop_rules": [
+    "Zero generality creep: strictly amazon/chronos-2 (120M), compile-time constants and static offsets only",
+    "Hard memory veto: any candidate exceeding 96,000,000 bytes WASM linear memory or triggering Workers Error 1101/1102 is infeasible",
+    "Stop any quantization or kernel mechanism after 3 consecutive non-improving attempts",
+    "Never silently truncate contexts, drop tasks, or sort raw outputs to pass a gate"
+  ]
+}

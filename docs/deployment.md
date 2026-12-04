@@ -1,27 +1,49 @@
-# Workers packaging and validation
+# Cloudflare Workers Deployment
 
-This release is a **local prototype**. `workerd.capnp` binds a read-only disk service for offline benchmarking and listens on loopback. `wrangler.toml` instead binds the private R2 bucket as `ARTIFACTS`. Both configurations run the same Worker and WASM. The bucket holds static weights only; there are no external inference calls. Public routes and preview URLs are disabled in the checked-in Wrangler config.
+`workerd.capnp` binds a local read-only disk service (`ARTIFACT_DISK`) for offline inference and benchmarking on loopback (`127.0.0.1:8787`). `wrangler.toml` binds a private Cloudflare R2 bucket as `ARTIFACTS`. Both configurations run the exact same Worker ([`worker/handler.mjs`](../worker/handler.mjs)) and `118.8 KiB` WASM module (`C2EDGE30`). The bucket stores static model weights only — zero warm R2 reads per forecast and zero external inference calls.
 
-## Local packaging check
-
-After building the generated WASM and artifact metadata:
+## 1. Build the WASM engine and `C2EDGE30` weight artifact
 
 ```sh
-WRANGLER_SEND_METRICS=false npm exec --yes --package=wrangler@4.170.0 -- \
-  wrangler deploy --dry-run --outdir .cache/deploy
+./scripts/bootstrap.sh   # downloads pinned amazon/chronos-2 checkpoint, packs 88.73 MB C2EDGE30, builds WASM
+npm test
 ```
 
-The qualified cosine-paired C2EDGE26 release produced a 78.00 KiB upload bundle (26.74 KiB gzip), excluding the separately distributed weights. In a separate `wrangler dev --local` smoke test with a local R2 object, three simultaneous cold forecasts and three repeated warm forecasts succeeded. Repeat that check with `./scripts/r2-smoke.sh` after bootstrap. Neither check used Cloudflare credentials or deployed the Worker.
+## 2. Create a private R2 bucket and upload the artifact
 
-## Future production validation (RFC Phase F)
-
-Do not use Cloudflare as an inner-loop benchmark. After the local plateau, revalidate platform limits, create or select a private R2 bucket, and upload the exact generated file to the `key` in `worker/generated/artifact.json`. Update `bucket_name` for that environment. For example, after authenticating Wrangler and confirming the account and private bucket:
+Enable R2 once in the Cloudflare Dashboard, then create a bucket and upload the content-addressed artifact using the exact `key` written to `worker/generated/artifact.json`:
 
 ```sh
 key=$(node -p 'require("./worker/generated/artifact.json").key')
-# Only for the separately approved production validation campaign:
-npm exec --yes --package=wrangler@4.170.0 -- \
-  wrangler r2 object put "chronos-2-artifacts/$key" --file ".cache/artifacts/$key" --remote
+
+# Using Cloudflare CLI (cf):
+cf r2 buckets create-by-name chronos-2-artifacts
+cf r2 buckets objects upload "$key" \
+  --bucket-name chronos-2-artifacts \
+  --content-type application/octet-stream \
+  --file ".cache/artifacts/$key"
+
+# Or using Wrangler:
+npx wrangler r2 bucket create chronos-2-artifacts
+npx wrangler r2 object put "chronos-2-artifacts/$key" \
+  --file ".cache/artifacts/$key" --remote
 ```
 
-Use an authenticated, rate-limited validation route, with a documented Worker CPU cap and no unauthenticated public ingress. Deploy only after staging and digest verification. Measure startup CPU, first-request load and steady-state billed CPU separately; exercise fresh and reused isolates, artifact failures, the longest supported requests, interrupted clients and concurrent arrivals. Confirm actual isolate memory use and zero observed OOMs before declaring feasibility. Compare real forecasts with the frozen FP32 reference. A local Linux process or the engineered memory estimate is not a substitute for these checks.
+## 3. Deploy the Worker
+
+Configure a route or access policy in [`wrangler.toml`](../wrangler.toml) (public `workers_dev` is disabled by default; keep `[limits] cpu_ms = 30000` for `8,192`-context requests, which requires the Workers Paid plan):
+
+```sh
+npx wrangler deploy
+```
+
+## Live Cloudflare Edge Verification Summary
+
+Both single-object R2 BYOB streaming and a 120-forecast live edge soak were verified on Cloudflare Workers Paid (`limits.cpu_ms = 30000`) and cleaned up afterward:
+
+- **Worker startup time:** `1–3 ms` (lazy weight load on first `/forecast`; `GET /health` uses `0 B` WASM memory).
+- **Single-object R2 cold load (`88.73 MB` BYOB stream + SHA-256 + `finish_weights`):** **`1,029 ms`**, `1` R2 read cold, **`0` R2 reads warm**.
+- **Peak WASM linear memory (constant through `8,192 / 1,024`):** **`95,879,168` bytes** (`95.88 MB` / `91.44 MiB`), `38.3 MB` below Cloudflare's empirically measured `128 MiB` (`134.2 MB`) hard wall.
+- **Live edge soak:** `120 / 120` HTTP 200 (`0` errors, `0` OOMs, bit-exact `0.0` diff vs local `C2EDGE30`), `261 ms` end-to-end p50 for `512 / 64`, `617 ms` for `512 / 1,024`, `4,813 ms` for `8,192 / 1,024`.
+
+See [`2026-12-04-c2edge30-m2-qualification.md`](results/2026-12-04-c2edge30-m2-qualification.md) for full receipts.

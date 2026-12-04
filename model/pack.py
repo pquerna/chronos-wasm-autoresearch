@@ -211,6 +211,164 @@ def pack(dst, t, ff_bits, ff_pairing, benchmark=False, diagnostic_fp32=False, fu
     return exact_sizes
 
 
+C2EDGE30_BYTES = 88_732_816
+C2EDGE30_Q8_OV_LAYERS = frozenset((11,))
+C2EDGE30_Q8_WI_LAYERS = frozenset((0, 1, 11))
+C2EDGE30_Q8_WO_LAYERS = frozenset((11,))
+
+
+def pack_c2edge30(dst, t):
+    """Zero-generality C2EDGE30 v2 exporter exclusively for amazon/chronos-2 (120M, 9 deciles).
+
+    Compile-time static byte layout (exact 87,995,536 B):
+      - Header (16 B): b'C2EDGE30' + version=2u32 + flags=0u32
+      - input_patch_embedding: hidden FP32(3072x48) + bias, output FP16(768x3072) + bias, residual FP32(768x48) + bias
+      - shared register vector: FP32(768)
+      - 12 encoder blocks, each:
+          time_norm FP32(768) + q Q6_G64 + k Q6_G64 + v Q8_G64 + o Q6_G64
+          group_norm FP32(768) + ov_diag FP32(768) + exact off-diagonal (O@V - diag) Q6_G64(768x768)
+          ff_norm FP32(768) + neuron-sorted wi (Q8_G64 on L0,1,11; Q6_G64 on L2..10) + neuron-sorted wo Q6_G64
+      - encoder.final_layer_norm: FP32(768)
+      - output_patch_embedding (9 native deciles [2,4,6,8,10,12,14,16,18]):
+          hidden FP16(3072x768) + bias, output FP32(144x3072) + bias, residual FP32(144x768) + bias
+    """
+    def tensor(name):
+        return t.get_tensor(name)
+
+    def write_f32(arr):
+        a = np.ascontiguousarray(arr, dtype='<f4')
+        assert np.isfinite(a).all(), 'Non-finite FP32 parameter'
+        dst.write(a.tobytes())
+
+    def write_f16(arr):
+        a = np.ascontiguousarray(arr, dtype='<f2')
+        assert np.isfinite(a).all(), 'FP16 overflow'
+        dst.write(a.tobytes())
+
+    def write_q8_g64(arr):
+        w = np.ascontiguousarray(arr, dtype=np.float64)
+        n, m = w.shape
+        assert m % 64 == 0, f'Q8_G64 requires width multiple of 64, got {m}'
+        ng = m // 64
+        wg = w.reshape(n, ng, 64)
+        scale = np.max(np.abs(wg), axis=-1, keepdims=True) / 127.0
+        safe = np.where(scale > 0, scale, 1.0)
+        q = np.clip(np.rint(wg / safe), -127, 127)
+        den = np.sum(q * q, axis=-1, keepdims=True)
+        num = np.sum(wg * q, axis=-1, keepdims=True)
+        scale = np.divide(num, den, out=scale.copy(), where=den > 0)
+        scales_f16 = np.ascontiguousarray(scale.reshape(n, ng), dtype='<f2')
+        assert np.isfinite(scales_f16).all(), 'Q8_G64 scale FP16 overflow'
+        q_i8 = np.ascontiguousarray(q.astype(np.int8))
+        dst.write(scales_f16.tobytes())
+        dst.write(q_i8.tobytes())
+
+    def write_q6_g64(arr):
+        w = np.ascontiguousarray(arr, dtype=np.float64)
+        n, m = w.shape
+        assert m % 64 == 0, f'Q6_G64 requires width multiple of 64, got {m}'
+        ng = m // 64
+        wg = w.reshape(n, ng, 64)
+        scale = np.max(np.abs(wg), axis=-1, keepdims=True) / 31.0
+        # 3-iteration closed-form alternating least-squares optimal scale per 64-element group
+        for _ in range(3):
+            safe = np.where(scale > 0, scale, 1.0)
+            q = np.clip(np.rint(wg / safe), -31, 31)
+            den = np.sum(q * q, axis=-1, keepdims=True)
+            num = np.sum(wg * q, axis=-1, keepdims=True)
+            scale = np.divide(num, den, out=scale.copy(), where=den > 0)
+        scales_f16 = np.ascontiguousarray(scale.reshape(n, ng), dtype='<f2')
+        assert np.isfinite(scales_f16).all(), 'Q6_G64 scale FP16 overflow'
+        # Shift signed [-31..+31] by +32 -> unsigned [1..63]
+        u = (q.astype(np.int16) + 32).astype(np.uint8)  # (n, ng, 64)
+        # SIMD-native split-plane layout per 64-element group (zero shuffles on unpack!):
+        #   low4 (32 B): byte[0..16] = u[0..16]&15 | (u[16..32]&15)<<4;
+        #                byte[16..32] = u[32..48]&15 | (u[48..64]&15)<<4
+        #   high2 (16 B): byte[0..16] = (u[0..16]>>4)&3 | ((u[16..32]>>4)&3)<<2 |
+        #                               ((u[32..48]>>4)&3)<<4 | ((u[48..64]>>4)&3)<<6
+        u0, u1, u2, u3 = u[:, :, 0:16], u[:, :, 16:32], u[:, :, 32:48], u[:, :, 48:64]
+        lo01 = (u0 & 0x0F) | ((u1 & 0x0F) << 4)
+        lo23 = (u2 & 0x0F) | ((u3 & 0x0F) << 4)
+        low4 = np.ascontiguousarray(np.concatenate([lo01, lo23], axis=-1), dtype=np.uint8)
+        high2 = np.ascontiguousarray(
+            ((u0 >> 4) & 3) | (((u1 >> 4) & 3) << 2) | (((u2 >> 4) & 3) << 4) | (((u3 >> 4) & 3) << 6),
+            dtype=np.uint8,
+        )
+        dst.write(scales_f16.tobytes())
+        dst.write(low4.tobytes())
+        dst.write(high2.tobytes())
+
+    dst.write(b'C2EDGE30')
+    dst.write(np.asarray([2, 0], dtype='<u4').tobytes())
+
+    # Input patch embedding
+    write_f32(tensor('input_patch_embedding.hidden_layer.weight'))
+    write_f32(tensor('input_patch_embedding.hidden_layer.bias'))
+    write_f16(tensor('input_patch_embedding.output_layer.weight'))
+    write_f32(tensor('input_patch_embedding.output_layer.bias'))
+    write_f32(tensor('input_patch_embedding.residual_layer.weight'))
+    write_f32(tensor('input_patch_embedding.residual_layer.bias'))
+
+    # Shared register token
+    write_f32(tensor('shared.weight')[1])
+
+    # 12 Encoder layers
+    for i in range(12):
+        block = f'encoder.block.{i}.layer'
+        write_f32(tensor(f'{block}.0.layer_norm.weight'))
+        write_q6_g64(tensor(f'{block}.0.self_attention.q.weight'))
+        write_q6_g64(tensor(f'{block}.0.self_attention.k.weight'))
+        write_q8_g64(tensor(f'{block}.0.self_attention.v.weight'))
+        write_q6_g64(tensor(f'{block}.0.self_attention.o.weight'))
+        write_f32(tensor(f'{block}.1.layer_norm.weight'))
+        o = tensor(f'{block}.1.self_attention.o.weight').astype(np.float64)
+        v = tensor(f'{block}.1.self_attention.v.weight').astype(np.float64)
+        ov = o @ v
+        ov_diag = np.diag(ov).copy()
+        ov_off = ov - np.diag(ov_diag)
+        write_f32(ov_diag)
+        if i in C2EDGE30_Q8_OV_LAYERS:
+            write_q8_g64(ov_off)
+        else:
+            write_q6_g64(ov_off)
+        write_f32(tensor(f'{block}.2.layer_norm.weight'))
+        wi = tensor(f'{block}.2.mlp.wi.weight')
+        wo = tensor(f'{block}.2.mlp.wo.weight')
+        # Exact mathematically-identical neuron permutation grouping wo outlier columns together
+        order = np.argsort(np.max(np.abs(wo), axis=0))
+        wi_sorted = wi[order, :]
+        wo_sorted = wo[:, order]
+        if i in C2EDGE30_Q8_WI_LAYERS:
+            write_q8_g64(wi_sorted)
+        else:
+            write_q6_g64(wi_sorted)
+        if i in C2EDGE30_Q8_WO_LAYERS:
+            write_q8_g64(wo_sorted)
+        else:
+            write_q6_g64(wo_sorted)
+
+    write_f32(tensor('encoder.final_layer_norm.weight'))
+
+    # Output patch embedding (9 native deciles)
+    rows = [16 * q + step for q in range(2, 19, 2) for step in range(16)]
+    write_f16(tensor('output_patch_embedding.hidden_layer.weight'))
+    write_f32(tensor('output_patch_embedding.hidden_layer.bias'))
+    write_f32(tensor('output_patch_embedding.output_layer.weight')[rows])
+    write_f32(tensor('output_patch_embedding.output_layer.bias')[rows])
+    write_f32(tensor('output_patch_embedding.residual_layer.weight')[rows])
+    write_f32(tensor('output_patch_embedding.residual_layer.bias')[rows])
+
+    written = dst.tell()
+    assert written == C2EDGE30_BYTES, f'Expected {C2EDGE30_BYTES} bytes, wrote {written}'
+    return {
+        'encoderFormat': 'Q6_G64_3iterLS+Q8_G64_v_L0_1_11_wi_L11_ov_wo',
+        'groupFusion': 'exact_full_rank_OV_diag_split',
+        'ffnNeuronOrder': 'wo_col_max_sorted',
+        'ioBigFormat': 'FP16',
+        'ioBoundaryFormat': 'FP32',
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ff-bits', type=int, choices=[4, 8], default=8)
@@ -220,7 +378,13 @@ def main():
     parser.add_argument('--full-group', action='store_true', help='original full-rank V/O with otherwise unchanged INT8 matrices')
     parser.add_argument('--head-fp32', action='store_true', help='FP32 output embedding, rank192 INT8 encoder')
     parser.add_argument('--float-activations', action='store_true', help='unchanged INT8 weights, FP32 activation arithmetic')
+    parser.add_argument('--c2edge30', action='store_true', help='(default) RFC 0005 specialized 88.73 MB C2EDGE30 artifact (9 deciles, Q6/Q8 encoder, diag-split fused O@V, FP16 big I/O, FP32 boundary)')
+    parser.add_argument('--legacy-p0', action='store_true', help='build legacy P0 C2EDGE26 3-quantile artifact')
     args = parser.parse_args()
+    legacy_flags = (args.legacy_p0, args.benchmark, args.diagnostic_fp32, args.full_group, args.head_fp32, args.float_activations)
+    use_c2edge30 = args.c2edge30 or not any(legacy_flags)
+    if args.c2edge30 and any(legacy_flags):
+        parser.error('--c2edge30 is mutually exclusive with legacy diagnostic flags')
     if args.full_group and args.ff_bits != 8:
         parser.error('dual-precision benchmark format requires eight-bit main encoder weights')
     if (args.diagnostic_fp32 or args.full_group or args.head_fp32 or args.float_activations) and not args.benchmark:
@@ -234,7 +398,10 @@ def main():
         tmp = dst.name
         try:
             with safe_open(MODEL / 'model.safetensors', framework='numpy') as t:
-                layout = pack(dst, t, args.ff_bits, args.ff_pairing, args.benchmark, args.diagnostic_fp32, args.full_group, args.head_fp32, args.float_activations)
+                if use_c2edge30:
+                    layout = pack_c2edge30(dst, t)
+                else:
+                    layout = pack(dst, t, args.ff_bits, args.ff_pairing, args.benchmark, args.diagnostic_fp32, args.full_group, args.head_fp32, args.float_activations)
             dst.close()
             digest = sha256(out / tmp)
             name = f'{digest}.bin'
@@ -243,16 +410,30 @@ def main():
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-    metadata = {'key': f'chronos-2/{name}', 'sha256': digest, 'size': file.stat().st_size,
-                'checkpoint': LOCK['revision'], 'format': 'C2FP32B1' if args.diagnostic_fp32 else 'C2DUAL03' if args.full_group else 'C2HEADF1' if args.head_fp32 else 'C2ACTF01' if args.float_activations else 'C2BENCH1' if args.benchmark else 'C2EDGE26', 'ffBits': 16 if args.diagnostic_fp32 else args.ff_bits,
-                'ffPairing': 'original' if args.diagnostic_fp32 else args.ff_pairing,
-                'groupRank': 768 if args.diagnostic_fp32 or args.full_group else 192,
-                'developmentAblation': DEVELOPMENT_ABLATION if args.full_group else None,
-                'encoderScalePolicy': 'closed-form least-squares for fixed original INT8 codes' if args.full_group else 'max-absolute',
-                'shortContextPrecision': 'original FP32 for all history lengths1..16; native FP32 activations; original FF order' if args.full_group else None,
-                'fallbackStorage': 'lossless canonical Huffman high words + raw low words; bounded row decode; diagnostic only' if args.full_group else None,
-                'outputWeightBits': 16 if args.diagnostic_fp32 else 32 if args.full_group or args.head_fp32 else 8}
-    metadata.update(layout)
+    if use_c2edge30:
+        metadata = {
+            'key': f'chronos-2/{name}',
+            'sha256': digest,
+            'size': file.stat().st_size,
+            'checkpoint': LOCK['revision'],
+            'format': 'C2EDGE30',
+            'quantiles': [q / 10 for q in range(1, 10)],
+            'groupRank': 768,
+            'ffBits': 6,
+            'outputWeightBits': 32,
+        }
+        metadata.update(layout)
+    else:
+        metadata = {'key': f'chronos-2/{name}', 'sha256': digest, 'size': file.stat().st_size,
+                    'checkpoint': LOCK['revision'], 'format': 'C2FP32B1' if args.diagnostic_fp32 else 'C2DUAL03' if args.full_group else 'C2HEADF1' if args.head_fp32 else 'C2ACTF01' if args.float_activations else 'C2BENCH1' if args.benchmark else 'C2EDGE26', 'ffBits': 16 if args.diagnostic_fp32 else args.ff_bits,
+                    'ffPairing': 'original' if args.diagnostic_fp32 else args.ff_pairing,
+                    'groupRank': 768 if args.diagnostic_fp32 or args.full_group else 192,
+                    'developmentAblation': DEVELOPMENT_ABLATION if args.full_group else None,
+                    'encoderScalePolicy': 'closed-form least-squares for fixed original INT8 codes' if args.full_group else 'max-absolute',
+                    'shortContextPrecision': 'original FP32 for all history lengths1..16; native FP32 activations; original FF order' if args.full_group else None,
+                    'fallbackStorage': 'lossless canonical Huffman high words + raw low words; bounded row decode; diagnostic only' if args.full_group else None,
+                    'outputWeightBits': 16 if args.diagnostic_fp32 else 32 if args.full_group or args.head_fp32 else 8}
+        metadata.update(layout)
     generated = ROOT / 'worker/generated'
     generated.mkdir(parents=True, exist_ok=True)
     (generated / 'artifact.json').write_text(json.dumps(metadata, indent=2) + '\n')

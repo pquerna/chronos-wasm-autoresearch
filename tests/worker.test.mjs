@@ -19,25 +19,37 @@ test('liveness, paths, and methods', async () => {
   assert.equal(response.headers.get('allow'), 'POST');
 });
 
-test('accepts only bounded, fully observed univariate input', async () => {
+test('accepts only bounded univariate input (1..8192 context, 1..1024 horizon, >=1 observed)', async () => {
   assert.equal((await post('{}', {})).status, 415);
-  for (const input of [null, [], {}, {history: [1], horizon: 1}, {history: Array(513).fill(1), horizon: 1},
-    {history: Array(16).fill(null), horizon: 7}, {history: Array(16).fill('1'), horizon: 1},
-    {history: Array(16).fill(1e80), horizon: 1}, {history: Array(16).fill(0), horizon: false},
-    {history: Array(16).fill(0), horizon: 65}, {history: Array(16).fill(0), horizon: 2.5},
-    {history: Array(16).fill(0), horizon: 7, covariates: []}]) {
+  for (const input of [
+    null,
+    [],
+    {},
+    {history: [], horizon: 1},
+    {history: Array(8193).fill(1), horizon: 1},
+    {history: Array(16).fill(null), horizon: 7},
+    {history: Array(16).fill('1'), horizon: 1},
+    {history: Array(16).fill(1e80), horizon: 1},
+    {history: Array(16).fill(0), horizon: false},
+    {history: Array(16).fill(0), horizon: 0},
+    {history: Array(16).fill(0), horizon: 1025},
+    {history: Array(16).fill(0), horizon: 2.5},
+    {history: Array(16).fill(0), horizon: 7, covariates: []},
+  ]) {
     assert.equal((await post(JSON.stringify(input))).status, 400, JSON.stringify(input));
   }
   assert.equal((await post('{')).status, 400);
   assert.equal((await post(new Uint8Array([0xc0, 0x80]))).status, 400);
 });
 
-test('enforces the body limit independent of Content-Length', async () => {
+test('enforces the 256 KiB body limit independent of Content-Length', async () => {
   let sent = 0;
-  const body = new ReadableStream({pull(controller) {
-    if (++sent <= 9) controller.enqueue(new Uint8Array(2048).fill(32));
-    else controller.close();
-  }});
+  const body = new ReadableStream({
+    pull(controller) {
+      if (++sent <= 130) controller.enqueue(new Uint8Array(2048).fill(32));
+      else controller.close();
+    },
+  });
   const response = await call('/forecast', {method: 'POST', body, duplex: 'half', headers: {'content-type': 'application/json'}});
   assert.equal(response.status, 413);
 });

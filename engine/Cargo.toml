@@ -5,6 +5,8 @@ edition = "2024"
 publish = false
 
 [features]
+default = ["c2edge30"]
+c2edge30 = []
 benchmark = []
 float-matrices = ["benchmark"]
 full-group = ["benchmark", "float-matrices", "short-fp32"]

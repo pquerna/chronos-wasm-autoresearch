@@ -1,10 +1,10 @@
 {
   "version": 1,
   "name": "Resident Chronos-2-distilled student for Workers",
-  "status": "proposed_protocol_not_trained_or_executable",
+  "status": "superseded_by_workers_resident_mixed_precision",
   "rfc": "docs/rfcs/0004-resident-student-distillation.md",
   "replaces": "research/targets/workers-memory-quality.json",
-  "activation": "Approve/freeze protocol before training. Do not reset or overwrite RFC2 history/gates. No deployment or paid compute authorization implied.",
+  "activation": "Superseded by research/targets/workers-resident-mixed-precision.json and RFC 0005. Retain as a historical design record only; do not execute from-scratch 13M student training.",
   "model_identity": "New versioned forecasting student; not the original amazon/chronos-2 checkpoint or a numerical-equivalence claim",
   "teacher": {
     "repository": "amazon/chronos-2",

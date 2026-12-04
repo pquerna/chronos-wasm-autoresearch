@@ -1,9 +1,14 @@
 //! Chronos-2 for one fully observed series, without covariates. Architecture
 //! derived from Amazon Chronos-2 (Apache-2.0); see model/lock.json.
-mod matrix;
+#[cfg(feature = "c2edge30")]
+mod c2edge30;
+#[cfg(feature = "c2edge30")]
+pub use c2edge30::*;
 
-use matrix::{Matrix, Quantized, Reader, SparseMatrix};
-use std::{arch::wasm32::*, cell::RefCell};
+#[cfg(not(feature = "c2edge30"))]
+mod legacy {
+    use super::matrix::{Matrix, Quantized, Reader, SparseMatrix};
+    use std::{arch::wasm32::*, cell::RefCell};
 
 const D: usize = 768;
 const FF: usize = 3072;
@@ -496,3 +501,9 @@ pub extern "C" fn forecast(context: usize, horizon: usize) -> i32 {
         i32::from(result.iter().all(|x| x.is_finite()))
     })
 }
+} // mod legacy
+
+#[cfg(not(feature = "c2edge30"))]
+mod matrix;
+#[cfg(not(feature = "c2edge30"))]
+pub use legacy::*;
