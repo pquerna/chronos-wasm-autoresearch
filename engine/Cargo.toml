@@ -6,6 +6,11 @@ publish = false
 
 [features]
 benchmark = []
+float-matrices = ["benchmark"]
+full-group = ["benchmark", "float-matrices", "short-fp32"]
+short-fp32 = ["float-matrices"]
+diagnostic-fp32 = ["float-matrices", "full-group"]
+float-activations = ["float-matrices"]
 
 [lib]
 crate-type = ["cdylib"]

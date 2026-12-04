@@ -9,7 +9,7 @@ const D: usize = 768;
 const FF: usize = 3072;
 const PATCH: usize = 16;
 const HEAD: usize = 64;
-const GROUP_RANK: usize = 192;
+const GROUP_RANK: usize = if cfg!(feature = "full-group") { D } else { 192 };
 #[cfg(not(feature = "benchmark"))]
 const MAX_CONTEXT: usize = 512;
 #[cfg(feature = "benchmark")]
@@ -23,7 +23,13 @@ const MAX_TOKENS: usize = MAX_CONTEXT / PATCH + 1 + MAX_HORIZON / PATCH;
 const Q: usize = 3;
 #[cfg(feature = "benchmark")]
 const Q: usize = 9;
-const MAX_WEIGHTS: usize = 108 * 1024 * 1024;
+const MAX_WEIGHTS: usize = if cfg!(feature = "diagnostic-fp32") {
+    512 * 1024 * 1024
+} else if cfg!(feature = "full-group") {
+    512 * 1024 * 1024
+} else {
+    108 * 1024 * 1024
+};
 const MIN_CONTEXT: usize = if cfg!(feature = "benchmark") { 1 } else { 16 };
 
 struct Linear {
@@ -188,7 +194,15 @@ struct Model {
 impl Model {
     fn parse(w: &[u8]) -> Option<Self> {
         let mut r = Reader { bytes: w, pos: 0 };
-        let magic = if cfg!(feature = "benchmark") {
+        let magic = if cfg!(feature = "diagnostic-fp32") {
+            b"C2FP32B1"
+        } else if cfg!(feature = "full-group") {
+            b"C2DUAL01"
+        } else if cfg!(feature = "float-activations") {
+            b"C2ACTF01"
+        } else if cfg!(feature = "float-matrices") {
+            b"C2HEADF1"
+        } else if cfg!(feature = "benchmark") {
             b"C2BENCH1"
         } else {
             b"C2EDGE26"
@@ -228,6 +242,12 @@ impl Model {
         result: &mut [f64],
         s: &mut Scratch,
     ) {
+        // A whole-call precision route at the model's public patch boundary.
+        // Always reset it; no value-, task- or evaluation-phase dispatch.
+        #[cfg(feature = "short-fp32")]
+        {
+            s.quant.exact = history.len() <= PATCH;
+        }
         let c = history.len().div_ceil(PATCH);
         let f = horizon.div_ceil(PATCH);
         let n = c + 1 + f;
@@ -299,7 +319,14 @@ impl Model {
         for t in 0..horizon {
             for q in 0..Q {
                 let z = out[(t / PATCH * Q + q) * PATCH + t % PATCH];
-                result[t * Q + q] = f64::from(z.sinh()) * scale + loc;
+                // Stock Chronos inverse normalization returns FP32. Retaining
+                // extra precision here changes equality/crossing semantics,
+                // especially for constant histories with the epsilon scale.
+                result[t * Q + q] = if cfg!(feature = "benchmark") {
+                    f64::from(z.sinh() * scale as f32 + loc as f32)
+                } else {
+                    f64::from(z.sinh()) * scale + loc
+                };
             }
         }
     }

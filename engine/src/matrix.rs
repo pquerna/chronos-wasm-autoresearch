@@ -31,6 +31,10 @@ pub(crate) struct Matrix {
     bits: u8,
     input: usize,
     output: usize,
+    #[cfg(feature = "float-matrices")]
+    expanded: Option<Vec<u8>>,
+    #[cfg(feature = "short-fp32")]
+    exact_start: Option<usize>,
 }
 
 const MAX_WIDTH: usize = 3072;
@@ -40,17 +44,45 @@ impl Matrix {
         let [bits, 0, 0, 0] = *r.take(4)? else {
             return None;
         };
-        if !matches!(bits, 4 | 8) || !(1..=MAX_WIDTH).contains(&input) {
+        if !(matches!(bits, 4 | 8) || (cfg!(feature = "float-matrices") && matches!(bits, 16 | 32)))
+            || !(1..=MAX_WIDTH).contains(&input)
+        {
             return None;
         }
         let start = r.pos;
         let stride = input.next_multiple_of(32) * bits as usize / 8;
-        r.take((4 + stride) * output)?;
+        r.take((if bits >= 16 { stride } else { 4 + stride }) * output)?;
+        #[cfg(feature = "short-fp32")]
+        let exact_start = if bits == 8 {
+            let start = r.pos;
+            r.take(input.next_multiple_of(32) * output * 4)?;
+            Some(start)
+        } else {
+            None
+        };
+        #[cfg(feature = "float-matrices")]
+        let expanded = if bits == 16 {
+            // Diagnostic-only eager expansion avoids per-MAC half decoding.
+            // This intentionally increases actual resident memory and must
+            // not be described as an inference-memory compression benefit.
+            Some(
+                r.bytes[start..r.pos]
+                    .chunks_exact(2)
+                    .flat_map(|b| half_to_float(u16::from_le_bytes([b[0], b[1]])).to_le_bytes())
+                    .collect(),
+            )
+        } else {
+            None
+        };
         Some(Self {
             start,
             bits,
             input,
             output,
+            #[cfg(feature = "float-matrices")]
+            expanded,
+            #[cfg(feature = "short-fp32")]
+            exact_start,
         })
     }
 
@@ -62,6 +94,36 @@ impl Matrix {
     /// Reuse a prepared input on projections of the same rows and width.
     /// `first` skips context rows when only future queries are needed.
     pub fn mul_prepared(&self, weights: &[u8], y: &mut [f32], x: &Quantized, first: usize) {
+        #[cfg(feature = "short-fp32")]
+        if x.exact && self.mul_exact(weights, &x.floats[first * self.input..], y) {
+            return;
+        }
+        #[cfg(feature = "float-matrices")]
+        if self.bits >= 16 {
+            if cfg!(feature = "diagnostic-fp32") || x.uses_exact() {
+                self.mul_float(weights, &x.floats[first * self.input..], y);
+            } else {
+                // Weight-only output-embedding ablation: preserve exactly
+                // the incumbent's quantized activation values and scales.
+                let padded = self.input.next_multiple_of(32);
+                let values: Vec<f32> = x
+                    .values
+                    .chunks_exact(padded)
+                    .zip(&x.scales)
+                    .skip(first)
+                    .flat_map(|(row, &scale)| {
+                        row[..self.input].iter().map(move |&v| f32::from(v) * scale)
+                    })
+                    .collect();
+                self.mul_float(weights, &values, y);
+            }
+            return;
+        }
+        #[cfg(feature = "float-activations")]
+        if self.bits == 8 {
+            self.mul_float_activations(weights, &x.floats[first * self.input..], y);
+            return;
+        }
         let padded = self.input.next_multiple_of(32);
         let x = Rows {
             values: &x.values[first * padded..],
@@ -74,6 +136,98 @@ impl Matrix {
             self.mul_impl::<8>(weights, y, &x);
         } else {
             self.mul_impl::<4>(weights, y, &x);
+        }
+    }
+
+    #[cfg(feature = "short-fp32")]
+    fn mul_exact(&self, bytes: &[u8], x: &[f32], y: &mut [f32]) -> bool {
+        let Some(start) = self.exact_start else {
+            return false;
+        };
+        let view = Self {
+            start,
+            bits: 32,
+            input: self.input,
+            output: self.output,
+            expanded: None,
+            exact_start: None,
+        };
+        view.mul_float(bytes, x, y);
+        true
+    }
+
+    #[cfg(feature = "float-matrices")]
+    fn mul_float(&self, bytes: &[u8], x: &[f32], y: &mut [f32]) {
+        let stored_stride = self.input.next_multiple_of(32) * self.bits as usize / 8;
+        let (weights, stride) = match &self.expanded {
+            Some(values) => (values.as_slice(), self.input.next_multiple_of(32) * 4),
+            None => (
+                &bytes[self.start..self.start + self.output * stored_stride],
+                stored_stride,
+            ),
+        };
+        for (row, out) in x
+            .chunks_exact(self.input)
+            .zip(y.chunks_exact_mut(self.output))
+        {
+            for (w, dst) in weights.chunks_exact(stride).zip(out) {
+                let mut sum = f32x4_splat(0.0);
+                for j in (0..self.input).step_by(4) {
+                    // SAFETY: dimensions are multiples of four; both loads
+                    // remain within the current input and weight row.
+                    unsafe {
+                        let values = if self.bits == 16 && self.expanded.is_none() {
+                            let half = |i: usize| {
+                                half_to_float(u16::from_le_bytes([w[i * 2], w[i * 2 + 1]]))
+                            };
+                            f32x4(half(j), half(j + 1), half(j + 2), half(j + 3))
+                        } else {
+                            v128_load(w.as_ptr().add(j * 4).cast())
+                        };
+                        sum = f32x4_add(
+                            sum,
+                            f32x4_mul(values, v128_load(row.as_ptr().add(j).cast())),
+                        );
+                    }
+                }
+                *dst = f32x4_extract_lane::<0>(sum)
+                    + f32x4_extract_lane::<1>(sum)
+                    + f32x4_extract_lane::<2>(sum)
+                    + f32x4_extract_lane::<3>(sum);
+            }
+        }
+    }
+
+    #[cfg(feature = "float-activations")]
+    fn mul_float_activations(&self, bytes: &[u8], x: &[f32], y: &mut [f32]) {
+        let padded = self.input.next_multiple_of(32);
+        let bytes = &bytes[self.start..self.start + self.output * (4 + padded)];
+        let (scales, weights) = bytes.split_at(self.output * 4);
+        for (row, out) in x
+            .chunks_exact(self.input)
+            .zip(y.chunks_exact_mut(self.output))
+        {
+            for (i, (w, dst)) in weights.chunks_exact(padded).zip(out).enumerate() {
+                let scale = f32x4_splat(f32::from_le_bytes(
+                    scales[i * 4..i * 4 + 4].try_into().unwrap(),
+                ));
+                let mut sum = f32x4_splat(0.0);
+                for j in (0..self.input).step_by(4) {
+                    let values = f32x4(
+                        w[j] as i8 as f32,
+                        w[j + 1] as i8 as f32,
+                        w[j + 2] as i8 as f32,
+                        w[j + 3] as i8 as f32,
+                    );
+                    // SAFETY: j spans four valid input values.
+                    let input = unsafe { v128_load(row.as_ptr().add(j).cast()) };
+                    sum = f32x4_add(sum, f32x4_mul(f32x4_mul(values, scale), input));
+                }
+                *dst = f32x4_extract_lane::<0>(sum)
+                    + f32x4_extract_lane::<1>(sum)
+                    + f32x4_extract_lane::<2>(sum)
+                    + f32x4_extract_lane::<3>(sum);
+            }
         }
     }
 
@@ -137,12 +291,28 @@ pub(crate) struct SparseMatrix(Matrix);
 impl SparseMatrix {
     pub fn read(r: &mut Reader, input: usize, output: usize) -> Option<Self> {
         let matrix = Matrix::read(r, input, output)?;
-        (matrix.bits == 8 && input.is_multiple_of(32) && output.is_multiple_of(32))
-            .then_some(Self(matrix))
+        ((matrix.bits == 8 || (cfg!(feature = "float-matrices") && matches!(matrix.bits, 16 | 32)))
+            && input.is_multiple_of(32)
+            && output.is_multiple_of(32))
+        .then_some(Self(matrix))
     }
 
     pub fn mul(&self, bytes: &[u8], x: &[f32], n: usize, y: &mut [f32], q: &mut Quantized) {
         let m = &self.0;
+        #[cfg(feature = "short-fp32")]
+        if q.exact && m.mul_exact(bytes, &x[..n * m.input], y) {
+            return;
+        }
+        #[cfg(feature = "float-matrices")]
+        if m.bits >= 16 {
+            m.mul_float(bytes, &x[..n * m.input], y);
+            return;
+        }
+        #[cfg(feature = "float-activations")]
+        {
+            self.mul_float_activations(bytes, &x[..n * m.input], y);
+            return;
+        }
         q.prepare(&x[..n * m.input], m.input);
         let bytes = &bytes[m.start..m.start + m.output * (m.input + 4)];
         let (scales, weights) = bytes.split_at(m.output * 4);
@@ -193,6 +363,69 @@ impl SparseMatrix {
     }
 }
 
+#[cfg(feature = "float-activations")]
+impl SparseMatrix {
+    fn mul_float_activations(&self, bytes: &[u8], x: &[f32], y: &mut [f32]) {
+        let m = &self.0;
+        let bytes = &bytes[m.start..m.start + m.output * (m.input + 4)];
+        let (scales, weights) = bytes.split_at(m.output * 4);
+        for (row, out) in x.chunks_exact(m.input).zip(y.chunks_exact_mut(m.output)) {
+            for (block, panel) in weights.chunks_exact(m.input * 32).enumerate() {
+                for lane in (0..32).step_by(4) {
+                    // SAFETY: four scales remain inside the output block.
+                    let scale =
+                        unsafe { v128_load(scales.as_ptr().add((block * 32 + lane) * 4).cast()) };
+                    let mut sum = f32x4_splat(0.0);
+                    for (j, pair) in row.chunks_exact(2).enumerate() {
+                        if pair[0] == 0.0 && pair[1] == 0.0 {
+                            continue;
+                        }
+                        // SAFETY: one input pair has exactly 64 bytes, and
+                        // lane*2 identifies eight valid bytes for four outputs.
+                        let w = unsafe {
+                            v128_load64_zero(panel.as_ptr().add(j * 64 + lane * 2).cast())
+                        };
+                        let wa =
+                            i8x16_shuffle::<0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6>(w, w);
+                        let wb =
+                            i8x16_shuffle::<1, 3, 5, 7, 1, 3, 5, 7, 1, 3, 5, 7, 1, 3, 5, 7>(w, w);
+                        let a =
+                            f32x4_convert_i32x4(i32x4_extend_low_i16x8(i16x8_extend_low_i8x16(wa)));
+                        let b =
+                            f32x4_convert_i32x4(i32x4_extend_low_i16x8(i16x8_extend_low_i8x16(wb)));
+                        sum = f32x4_add(
+                            sum,
+                            f32x4_add(
+                                f32x4_mul(f32x4_mul(a, scale), f32x4_splat(pair[0])),
+                                f32x4_mul(f32x4_mul(b, scale), f32x4_splat(pair[1])),
+                            ),
+                        );
+                    }
+                    // SAFETY: each lane group covers exactly four outputs.
+                    unsafe {
+                        v128_store(out.as_mut_ptr().add(block * 32 + lane).cast(), sum);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "float-matrices")]
+fn half_to_float(bits: u16) -> f32 {
+    let sign = (u32::from(bits) & 0x8000) << 16;
+    let exponent = (bits >> 10) & 31;
+    let fraction = u32::from(bits & 1023);
+    if exponent == 0 {
+        let value = fraction as f32 * (1.0 / 16777216.0);
+        if sign == 0 { value } else { -value }
+    } else if exponent == 31 {
+        f32::from_bits(sign | 0x7f800000 | fraction << 13)
+    } else {
+        f32::from_bits(sign | (u32::from(exponent) + 112) << 23 | fraction << 13)
+    }
+}
+
 struct Rows<'a> {
     values: &'a [i16],
     scales: &'a [f32],
@@ -200,12 +433,33 @@ struct Rows<'a> {
 
 #[derive(Default)]
 pub(crate) struct Quantized {
+    #[cfg(feature = "short-fp32")]
+    pub(crate) exact: bool,
     values: Vec<i16>,
     scales: Vec<f32>,
+    #[cfg(feature = "float-matrices")]
+    floats: Vec<f32>,
 }
 
 impl Quantized {
+    #[cfg(feature = "float-matrices")]
+    fn uses_exact(&self) -> bool {
+        #[cfg(feature = "short-fp32")]
+        {
+            self.exact
+        }
+        #[cfg(not(feature = "short-fp32"))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn prepare(&mut self, x: &[f32], width: usize) {
+        #[cfg(feature = "float-matrices")]
+        {
+            self.floats.clear();
+            self.floats.extend_from_slice(x);
+        }
         let padded = width.next_multiple_of(32);
         let tokens = x.len() / width;
         self.values.resize(tokens * padded, 0);
