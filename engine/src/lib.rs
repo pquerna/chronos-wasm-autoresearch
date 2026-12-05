@@ -1,12 +1,16 @@
-//! Specialized WebAssembly SIMD inference engine for univariate Amazon
-//! Chronos-2 (supports missing values, without covariates). Architecture
-//! derived from Amazon Chronos-2 (Apache-2.0); see model/lock.json.
-#[cfg(feature = "c2edge30")]
+//! Specialized WebAssembly SIMD inference engine for Amazon Chronos-3
+//! (mini all-in-one & small 2-Worker sharded) and Chronos-2.
+#[cfg(any(feature = "c3-mini", feature = "c3-small-front", feature = "c3-small-back"))]
+mod chronos3;
+#[cfg(any(feature = "c3-mini", feature = "c3-small-front", feature = "c3-small-back"))]
+pub use chronos3::*;
+
+#[cfg(all(feature = "c2edge30", not(any(feature = "c3-mini", feature = "c3-small-front", feature = "c3-small-back"))))]
 mod c2edge30;
-#[cfg(feature = "c2edge30")]
+#[cfg(all(feature = "c2edge30", not(any(feature = "c3-mini", feature = "c3-small-front", feature = "c3-small-back"))))]
 pub use c2edge30::*;
 
-#[cfg(not(feature = "c2edge30"))]
+#[cfg(not(any(feature = "c2edge30", feature = "c3-mini", feature = "c3-small-front", feature = "c3-small-back")))]
 mod legacy {
     use super::matrix::{Matrix, Quantized, Reader, SparseMatrix};
     use std::{arch::wasm32::*, cell::RefCell};
@@ -504,7 +508,7 @@ pub extern "C" fn forecast(context: usize, horizon: usize) -> i32 {
 }
 } // mod legacy
 
-#[cfg(not(feature = "c2edge30"))]
+#[cfg(not(any(feature = "c2edge30", feature = "c3-mini", feature = "c3-small-front", feature = "c3-small-back")))]
 mod matrix;
-#[cfg(not(feature = "c2edge30"))]
+#[cfg(not(any(feature = "c2edge30", feature = "c3-mini", feature = "c3-small-front", feature = "c3-small-back")))]
 pub use legacy::*;

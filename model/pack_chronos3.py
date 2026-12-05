@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Deterministic C3EDGE01 weight exporter for pinned Amazon Chronos-3 checkpoints.
+
+Produces three compile-time-static artifacts (zero calibration data):
+  - mini        (variant 1): Single all-in-one Worker (6L, D=512, FF=2048, ~56 MB)
+  - small-front (variant 2): 2-Worker pipeline shard A (L0..6 + front/text, ~85 MB)
+  - small-back  (variant 3): 2-Worker pipeline shard B (L7..11 + output + agg, ~84 MB)
+"""
+import argparse
+import hashlib
+import json
+import os
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from huggingface_hub import hf_hub_download
+from safetensors import safe_open
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCK = json.loads((ROOT / 'model/lock-chronos3.json').read_text())['models']
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_checkpoint(size: str) -> Path:
+    entry = LOCK[size]
+    dst_dir = ROOT / '.cache/model' / f'chronos-3-{size}'
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for fname, expected in entry['files'].items():
+        local = dst_dir / fname
+        if not local.exists():
+            cached = Path(hf_hub_download(entry['repo'], fname, revision=entry['revision']))
+            local.write_bytes(cached.read_bytes())
+        actual = sha256_file(local)
+        if actual != expected:
+            raise RuntimeError(f'{size}/{fname}: sha256 mismatch {actual} != {expected}')
+    return dst_dir
+
+
+def write_f32(dst, arr):
+    a = np.ascontiguousarray(arr, dtype='<f4')
+    assert np.isfinite(a).all(), 'Non-finite FP32 parameter'
+    dst.write(a.tobytes())
+
+
+def write_f16(dst, arr):
+    a = np.ascontiguousarray(arr, dtype='<f2')
+    assert np.isfinite(a).all(), 'FP16 overflow'
+    dst.write(a.tobytes())
+
+
+def write_q8_g64(dst, arr, pad_cols: int | None = None):
+    w = np.ascontiguousarray(arr, dtype=np.float64)
+    n, m = w.shape
+    if pad_cols is not None:
+        assert pad_cols >= m and pad_cols % 64 == 0
+        if pad_cols > m:
+            padded = np.zeros((n, pad_cols), dtype=np.float64)
+            padded[:, :m] = w
+            w = padded
+            m = pad_cols
+    assert m % 64 == 0, f'Q8_G64 requires width multiple of 64, got {m}'
+    ng = m // 64
+    wg = w.reshape(n, ng, 64)
+    scale = np.max(np.abs(wg), axis=-1, keepdims=True) / 127.0
+    safe = np.where(scale > 0, scale, 1.0)
+    q = np.clip(np.rint(wg / safe), -127, 127)
+    den = np.sum(q * q, axis=-1, keepdims=True)
+    num = np.sum(wg * q, axis=-1, keepdims=True)
+    scale = np.divide(num, den, out=scale.copy(), where=den > 0)
+    scales_f16 = np.ascontiguousarray(scale.reshape(n, ng), dtype='<f2')
+    assert np.isfinite(scales_f16).all(), 'Q8_G64 scale FP16 overflow'
+    q_i8 = np.ascontiguousarray(q.astype(np.int8))
+    dst.write(scales_f16.tobytes())
+    dst.write(q_i8.tobytes())
+
+
+def write_q6_g64(dst, arr, pad_cols: int | None = None):
+    w = np.ascontiguousarray(arr, dtype=np.float64)
+    n, m = w.shape
+    if pad_cols is not None:
+        assert pad_cols >= m and pad_cols % 64 == 0
+        if pad_cols > m:
+            padded = np.zeros((n, pad_cols), dtype=np.float64)
+            padded[:, :m] = w
+            w = padded
+            m = pad_cols
+    assert m % 64 == 0, f'Q6_G64 requires width multiple of 64, got {m}'
+    ng = m // 64
+    wg = w.reshape(n, ng, 64)
+    scale = np.max(np.abs(wg), axis=-1, keepdims=True) / 31.0
+    for _ in range(3):
+        safe = np.where(scale > 0, scale, 1.0)
+        q = np.clip(np.rint(wg / safe), -31, 31)
+        den = np.sum(q * q, axis=-1, keepdims=True)
+        num = np.sum(wg * q, axis=-1, keepdims=True)
+        scale = np.divide(num, den, out=scale.copy(), where=den > 0)
+    scales_f16 = np.ascontiguousarray(scale.reshape(n, ng), dtype='<f2')
+    assert np.isfinite(scales_f16).all(), 'Q6_G64 scale FP16 overflow'
+    u = (q.astype(np.int16) + 32).astype(np.uint8)
+    u0, u1, u2, u3 = u[:, :, 0:16], u[:, :, 16:32], u[:, :, 32:48], u[:, :, 48:64]
+    lo01 = (u0 & 0x0F) | ((u1 & 0x0F) << 4)
+    lo23 = (u2 & 0x0F) | ((u3 & 0x0F) << 4)
+    low4 = np.ascontiguousarray(np.concatenate([lo01, lo23], axis=-1), dtype=np.uint8)
+    high2 = np.ascontiguousarray(
+        ((u0 >> 4) & 3) | (((u1 >> 4) & 3) << 2) | (((u2 >> 4) & 3) << 4) | (((u3 >> 4) & 3) << 6),
+        dtype=np.uint8,
+    )
+    dst.write(scales_f16.tobytes())
+    dst.write(low4.tobytes())
+    dst.write(high2.tobytes())
+
+
+def write_front(dst, t):
+    # input_patch_embedding (all FP16 weights, FP32 biases)
+    write_f16(dst, t.get_tensor('input_patch_embedding.hidden_layer.weight'))
+    write_f32(dst, t.get_tensor('input_patch_embedding.hidden_layer.bias'))
+    write_f16(dst, t.get_tensor('input_patch_embedding.output_layer.weight'))
+    write_f32(dst, t.get_tensor('input_patch_embedding.output_layer.bias'))
+    write_f16(dst, t.get_tensor('input_patch_embedding.residual_layer.weight'))
+    write_f32(dst, t.get_tensor('input_patch_embedding.residual_layer.bias'))
+    # frame.mlp (all FP16 weights, FP32 biases)
+    write_f16(dst, t.get_tensor('frame.mlp.hidden_layer.weight'))
+    write_f32(dst, t.get_tensor('frame.mlp.hidden_layer.bias'))
+    write_f16(dst, t.get_tensor('frame.mlp.output_layer.weight'))
+    write_f32(dst, t.get_tensor('frame.mlp.output_layer.bias'))
+    write_f16(dst, t.get_tensor('frame.mlp.residual_layer.weight'))
+    write_f32(dst, t.get_tensor('frame.mlp.residual_layer.bias'))
+    # text prefix (sentinel FP32, tags FP32, projector Q8_G64 + FP32 biases)
+    write_f32(dst, t.get_tensor('text.sentinel.weight').reshape(-1))
+    write_f32(dst, t.get_tensor('text.tags.weight'))
+    write_q8_g64(dst, t.get_tensor('text.projector.hidden_layer.weight'))
+    write_f32(dst, t.get_tensor('text.projector.hidden_layer.bias'))
+    write_q8_g64(dst, t.get_tensor('text.projector.output_layer.weight'))
+    write_f32(dst, t.get_tensor('text.projector.output_layer.bias'))
+    write_q8_g64(dst, t.get_tensor('text.projector.residual_layer.weight'))
+    write_f32(dst, t.get_tensor('text.projector.residual_layer.bias'))
+    # [REG] token = shared.weight[1]
+    write_f32(dst, t.get_tensor('shared.weight')[1])
+
+
+def write_encoder_layer(dst, t, idx: int):
+    block = f'encoder.block.{idx}.layer'
+    # Time self-attention (Q8_G64 weights, FP32 norms & logn_gain)
+    write_f32(dst, t.get_tensor(f'{block}.0.layer_norm.weight'))
+    write_q8_g64(dst, t.get_tensor(f'{block}.0.self_attention.q.weight'))
+    write_q8_g64(dst, t.get_tensor(f'{block}.0.self_attention.k.weight'))
+    write_q8_g64(dst, t.get_tensor(f'{block}.0.self_attention.v.weight'))
+    write_q8_g64(dst, t.get_tensor(f'{block}.0.self_attention.o.weight'))
+    write_f32(dst, t.get_tensor(f'{block}.0.self_attention.q_norm.weight'))
+    write_f32(dst, t.get_tensor(f'{block}.0.self_attention.k_norm.weight'))
+    write_f32(dst, t.get_tensor(f'{block}.0.self_attention.logn_gain'))
+    # Group self-attention (full multi-row Q8_G64 + SeriesPhase FP32)
+    write_f32(dst, t.get_tensor(f'{block}.1.layer_norm.weight'))
+    write_q8_g64(dst, t.get_tensor(f'{block}.1.self_attention.q.weight'))
+    write_q8_g64(dst, t.get_tensor(f'{block}.1.self_attention.k.weight'))
+    write_q8_g64(dst, t.get_tensor(f'{block}.1.self_attention.v.weight'))
+    write_q8_g64(dst, t.get_tensor(f'{block}.1.self_attention.o.weight'))
+    write_f32(dst, t.get_tensor(f'{block}.1.self_attention.q_norm.weight'))
+    write_f32(dst, t.get_tensor(f'{block}.1.self_attention.k_norm.weight'))
+    write_f32(dst, t.get_tensor(f'{block}.1.self_attention.logn_gain'))
+    write_f32(dst, t.get_tensor(f'{block}.1.series_rope.signal'))
+    # FeedForward (exact wo-col-max neuron-sorted SiLU FFN in Q8_G64)
+    write_f32(dst, t.get_tensor(f'{block}.2.layer_norm.weight'))
+    wi = t.get_tensor(f'{block}.2.mlp.wi.weight')
+    wo = t.get_tensor(f'{block}.2.mlp.wo.weight')
+    order = np.argsort(np.max(np.abs(wo), axis=0))
+    write_q8_g64(dst, wi[order, :])
+    write_q8_g64(dst, wo[:, order])
+
+
+def write_back(dst, t, d_model: int, agg_q6: bool):
+    qfn = write_q6_g64 if agg_q6 else write_q8_g64
+    pad_tok = d_model + 64  # D + 17 padded up to multiple of 64
+    # encoder.final_layer_norm
+    write_f32(dst, t.get_tensor('encoder.final_layer_norm.weight'))
+    # output_patch_embedding (ALL 103 quantiles in lossless native FP16, FP32 biases)
+    write_f16(dst, t.get_tensor('output_patch_embedding.hidden_layer.weight'))
+    write_f32(dst, t.get_tensor('output_patch_embedding.hidden_layer.bias'))
+    write_f16(dst, t.get_tensor('output_patch_embedding.output_layer.weight'))
+    write_f32(dst, t.get_tensor('output_patch_embedding.output_layer.bias'))
+    write_f16(dst, t.get_tensor('output_patch_embedding.residual_layer.weight'))
+    write_f32(dst, t.get_tensor('output_patch_embedding.residual_layer.bias'))
+    # aggregation_head
+    qfn(dst, t.get_tensor('aggregation_head.token_block.hidden_layer.weight'), pad_cols=pad_tok)
+    write_f32(dst, t.get_tensor('aggregation_head.token_block.hidden_layer.bias'))
+    qfn(dst, t.get_tensor('aggregation_head.token_block.output_layer.weight'))
+    write_f32(dst, t.get_tensor('aggregation_head.token_block.output_layer.bias'))
+    qfn(dst, t.get_tensor('aggregation_head.token_block.residual_layer.weight'), pad_cols=pad_tok)
+    write_f32(dst, t.get_tensor('aggregation_head.token_block.residual_layer.bias'))
+    for q_i in range(3):
+        write_f32(dst, t.get_tensor(f'aggregation_head.queries.{q_i}'))
+    for pair in range(2):
+        ai = pair * 2
+        fi = pair * 2 + 1
+        write_f32(dst, t.get_tensor(f'aggregation_head.layers.{ai}.layer_norm.weight'))
+        qfn(dst, t.get_tensor(f'aggregation_head.layers.{ai}.self_attention.q.weight'))
+        qfn(dst, t.get_tensor(f'aggregation_head.layers.{ai}.self_attention.k.weight'))
+        qfn(dst, t.get_tensor(f'aggregation_head.layers.{ai}.self_attention.v.weight'))
+        qfn(dst, t.get_tensor(f'aggregation_head.layers.{ai}.self_attention.o.weight'))
+        write_f32(dst, t.get_tensor(f'aggregation_head.layers.{ai}.self_attention.q_norm.weight'))
+        write_f32(dst, t.get_tensor(f'aggregation_head.layers.{ai}.self_attention.k_norm.weight'))
+        write_f32(dst, t.get_tensor(f'aggregation_head.layers.{fi}.layer_norm.weight'))
+        wi = t.get_tensor(f'aggregation_head.layers.{fi}.mlp.wi.weight')
+        wo = t.get_tensor(f'aggregation_head.layers.{fi}.mlp.wo.weight')
+        order = np.argsort(np.max(np.abs(wo), axis=0))
+        qfn(dst, wi[order, :])
+        qfn(dst, wo[:, order])
+    write_f32(dst, t.get_tensor('aggregation_head.final_layer_norm.weight'))
+    qfn(dst, t.get_tensor('aggregation_head.output_block.hidden_layer.weight'))
+    write_f32(dst, t.get_tensor('aggregation_head.output_block.hidden_layer.bias'))
+    write_f16(dst, t.get_tensor('aggregation_head.output_block.output_layer.weight'))
+    write_f32(dst, t.get_tensor('aggregation_head.output_block.output_layer.bias'))
+    write_f16(dst, t.get_tensor('aggregation_head.output_block.residual_layer.weight'))
+    write_f32(dst, t.get_tensor('aggregation_head.output_block.residual_layer.bias'))
+
+
+VARIANTS = {
+    'mini':        {'size': 'mini',  'id': 1, 'd_model': 512, 'layers': range(0, 6),  'front': True,  'back': True,  'agg_q6': False, 'meta_file': 'artifact-c3-mini.json'},
+    'small-front': {'size': 'small', 'id': 2, 'd_model': 768, 'layers': range(0, 7),  'front': True,  'back': False, 'agg_q6': False, 'meta_file': 'artifact-c3-small-front.json'},
+    'small-back':  {'size': 'small', 'id': 3, 'd_model': 768, 'layers': range(7, 12), 'front': False, 'back': True,  'agg_q6': True,  'meta_file': 'artifact-c3-small-back.json'},
+}
+
+
+def pack_variant(name: str):
+    v = VARIANTS[name]
+    ckpt_dir = ensure_checkpoint(v['size'])
+    out_dir = ROOT / '.cache/artifacts/chronos-3'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=out_dir, prefix=f'.{name}-', delete=False) as dst:
+        tmp = Path(dst.name)
+        try:
+            with safe_open(ckpt_dir / 'model.safetensors', framework='numpy') as t:
+                dst.write(b'C3EDGE01')
+                dst.write(np.asarray([v['id'], 0], dtype='<u4').tobytes())
+                if v['front']:
+                    write_front(dst, t)
+                for layer_idx in v['layers']:
+                    write_encoder_layer(dst, t, layer_idx)
+                if v['back']:
+                    write_back(dst, t, v['d_model'], agg_q6=v['agg_q6'])
+            dst.close()
+            digest = sha256_file(tmp)
+            final = out_dir / f'{digest}.bin'
+            os.replace(tmp, final)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+    meta = {
+        'key': f'chronos-3/{digest}.bin',
+        'sha256': digest,
+        'size': final.stat().st_size,
+        'variant': name,
+        'variantId': v['id'],
+        'model': LOCK[v['size']]['repo'],
+        'checkpoint': LOCK[v['size']]['revision'],
+        'format': 'C3EDGE01',
+        'dModel': v['d_model'],
+        'layers': [v['layers'].start, v['layers'].stop],
+        'hasFront': v['front'],
+        'hasBack': v['back'],
+        'aggQ6': v['agg_q6'],
+    }
+    gen = ROOT / 'worker/generated'
+    gen.mkdir(parents=True, exist_ok=True)
+    (gen / v['meta_file']).write_text(json.dumps(meta, indent=2) + '\n')
+    print(f'{name:<12}: {meta["size"]:>11,} B ({meta["size"]/1e6:5.2f} MB) | sha256={digest[:16]}... -> worker/generated/{v["meta_file"]}')
+    return meta
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('variants', nargs='*', choices=list(VARIANTS.keys()))
+    args = parser.parse_args()
+    for name in (args.variants or list(VARIANTS.keys())):
+        pack_variant(name)
+
+
+if __name__ == '__main__':
+    main()

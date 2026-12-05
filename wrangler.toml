@@ -1,4 +1,4 @@
-name = "chronos-2-edge"
+name = "chronos-3-mini-edge"
 main = "worker/index.mjs"
 compatibility_date = "2026-12-01"
 # Keep unauthenticated public endpoints off by default. Enable workers_dev or a
@@ -11,4 +11,7 @@ cpu_ms = 30000
 
 [[r2_buckets]]
 binding = "ARTIFACTS"
-bucket_name = "chronos-2-artifacts"
+bucket_name = "chronos-3-artifacts"
+
+[ai]
+binding = "AI"

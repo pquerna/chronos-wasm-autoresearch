@@ -1,0 +1,19 @@
+name = "chronos-3-small-front"
+main = "worker/c3-small-front.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = false
+
+[limits]
+cpu_ms = 30000
+
+[[r2_buckets]]
+binding = "ARTIFACTS"
+bucket_name = "chronos-3-artifacts"
+
+[[services]]
+binding = "CHRONOS_BACK"
+service = "chronos-3-small-back"
+
+[ai]
+binding = "AI"

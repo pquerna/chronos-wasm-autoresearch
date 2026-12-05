@@ -1,5 +1,5 @@
-import engine from './generated/engine.wasm';
-import artifact from './generated/artifact.json';
-import {createWorker} from './handler.mjs';
+import engine from './generated/engine-c3-mini.wasm';
+import artifact from './generated/artifact-c3-mini.json';
+import {createChronos3Worker} from './chronos3-handler.mjs';
 
-export default createWorker(engine, artifact);
+export default createChronos3Worker(engine, artifact);

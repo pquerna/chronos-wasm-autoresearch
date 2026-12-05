@@ -1,16 +1,20 @@
 {
   "name": "chronos-wasm-autoresearch",
-  "version": "1.0.0",
-  "description": "Specialized 119 KiB WebAssembly SIMD inference engine running 120M-parameter Amazon Chronos-2 resident in 95.9 MB inside Cloudflare Workers.",
+  "version": "2.0.0",
+  "description": "Specialized WebAssembly SIMD inference engines running Amazon Chronos-3 (46M mini in 1 Worker, 156M small across 2 Workers via Service Binding) and Chronos-2 resident inside Cloudflare Workers.",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22" },
   "scripts": {
     "build": "bash scripts/build.sh",
-    "pack": ".cache/venv/bin/python model/pack.py",
+    "build:c3": "bash scripts/build-chronos3.sh",
+    "pack": ".cache/venv-c3/bin/python model/pack_chronos3.py",
+    "pack:c2": ".cache/venv/bin/python model/pack.py",
     "test": "node --test tests/*.test.mjs && python3 -m unittest discover -s tests",
     "serve": "workerd serve workerd.capnp",
+    "serve:small": "workerd serve workerd-small.capnp",
+    "serve:c2": "workerd serve workerd-c2.capnp",
     "evaluate": ".cache/venv/bin/python campaigns/rfc5/evaluate.py --output .cache/c2edge30/eval --cpu 8"
   },
   "devDependencies": { "workerd": "1.20261201.1" }

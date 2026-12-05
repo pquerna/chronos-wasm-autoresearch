@@ -1,58 +1,54 @@
-# Chronos-2 in 96 MB of WebAssembly
+# Chronos-3 in Cloudflare Workers (WebAssembly SIMD)
 
-**Full 120M-parameter [Amazon Chronos-2](https://huggingface.co/amazon/chronos-2) time-series forecasting compiled into a 119 KiB Rust/WASM SIMD engine — ~10× less RAM than PyTorch, faster on single-core CPU for typical forecasts, within ±0.12% of FP32 across 224 public benchmarks, and running resident inside a single Cloudflare Worker.**
+**Amazon [Chronos-3](https://huggingface.co/collections/amazon/chronos-3) time-series forecasting compiled into a specialized Rust/WASM SIMD128 engine — supporting univariate, multivariate + known-future covariates, native `sum`/`max`/`min` aggregation, all 103 non-crossing quantiles, and live natural-language text steering via Cloudflare Workers AI (`@cf/qwen/qwen3-embedding-0.6b`).**
 
-No GPUs. No containers. No external inference APIs. No calibration data or retraining.
+No GPUs. No containers. No external inference APIs. Zero 4-bit quantization. Zero calibration data.
 
-| | PyTorch FP32 (CPU) | This Engine (WASM SIMD) | Delta |
-|---|---:|---:|---|
-| **Weight file** | 478.0 MB | **88.7 MB** | **5.4× smaller** |
-| **Peak memory (`8,192 / 1,024`)** | 959.8 MB RSS | **95.9 MB WASM** (fits 128 MiB Worker) | **~10× less RAM** |
-| **Runtime binary** | Python + PyTorch + OpenBLAS | **119 KiB** `.wasm` (`37.5 KiB` gz) | Zero runtime deps |
-| **Single-core CPU (`512 / 64` p50)** | 112.0 ms | **96.6 ms** | **1.16× faster** |
-| **3,800 benchmark forecasts (`512` ctx)** | 403.9 s | **363.1 s** | **1.11× faster** (`1.42×` on Chronos-II) |
-| **Accuracy (224 tasks, 9 deciles)** | baseline | **±0.12%** SQL / WQL / MASE | Indistinguishable from FP32 |
-| **Live Cloudflare Workers edge** | Cannot run (OOM) | **261 ms** p50 (`512/64`) · **1.03 s** R2 cold | `0` warm R2 reads |
+Two complementary edge architectures share the same unified Rust/WASM codebase ([`engine/src/chronos3.rs`](engine/src/chronos3.rs)):
 
-Supports the full univariate `amazon/chronos-2` contract: **1–8,192** context length (including `null` missing values), **1–1,024** forecast horizon, and all **9 native deciles** (`0.1` through `0.9`).
+1. **Architecture 1 — Single All-in-One Worker (`chronos-3-mini`, 46M):** Fits completely inside **one** 128 MiB Cloudflare Worker (`63.4 MB` peak WASM RAM — `70.8 MB` below the ceiling), runs **2.9× faster** than Chronos-2 on `512/64` (`31.7 ms` local `workerd` / `147 ms` live edge HTTPS p50), and cuts error by **-4.9% SQL / -10.7% MASE** over Chronos-2 (`-6.3%` SQL with `"mode": "accurate"` TTA).
+2. **Architecture 2 — Two-Worker Sharded Pipeline (`chronos-3-small`, 156M):** Splits the 12-layer 156M checkpoint cleanly across **two** 128 MiB Cloudflare Workers connected via a private **Service Binding** (`C3SHARD1` FP16 handoff, `29–875 KB`), keeping pure `FP16` I/O + `Q8_G64` encoder weights across all 12 layers (`94.4 MB` front / `95.1 MB` back peak RAM), cutting error by **-6.9% to -9.2% SQL / -16.7% MASE** vs Chronos-2 with **-0.02% to -0.05%** drift from upstream PyTorch FP32, and cutting live cloud failover MAE by **-83.2%** via Workers AI text steering.
+
+*(The Chronos-2 `C2EDGE30` engine remains in [`engine/src/c2edge30.rs`](engine/src/c2edge30.rs) and `worker/c2-index.mjs` for side-by-side comparison.)*
+
+| | Chronos-2 Edge (`120M`, 1 Worker) | **Chronos-3 Mini (`46M`, 1 Worker)** | **Chronos-3 Small (`156M`, 2 Workers)** |
+|---|---:|---:|---:|
+| **Weight artifact(s)** | 88.7 MB | **55.8 MB** | **84.9 MB + 84.4 MB** |
+| **Peak WASM RAM (`8,192 / 1,024`)** | 95.9 MB | **63.4 MB** (`70.8 MB` free) | **94.4 MB / 95.1 MB** (`~39 MB` free ea.) |
+| **WASM binary (raw / gz)** | 119 KiB / 38 KiB | **178 KiB** / **63 KiB** | **126 + 133 KiB** / **52 + 53 KiB** |
+| **Local `workerd` (`512 / 64` p50)** | 93.2 ms | **31.7 ms** (**2.9× faster**) | **117.0 ms** (`60.3 KB` handoff) |
+| **Live Cloudflare Edge (`512 / 64` p50)** | 261 ms | **147 ms** (**1.8× faster**) | **329 ms** (`102 ms` back shard) |
+| **Live Cloudflare Edge (`8,192 / 1,024`)** | 4,813 ms | **1,895 ms** (**2.5× faster**) | **6,987 ms** (`874 KB` handoff) |
+| **43-task SQL / MASE vs Chronos-2 (`fast`)** | baseline | **-4.91% / -10.74%** | **-6.93% / -16.71%** |
+| **43-task SQL / MASE vs Chronos-2 (`accurate`)** | — | **-6.32% / -9.15%** | **-9.23% / -11.64%** |
+| **Drift vs upstream PyTorch FP32 (SQL)** | -0.11% | **-0.09% (`fast`) / +0.04% (`accurate`)** | **-0.05% (`fast`) / -0.02% (`accurate`)** |
+| **Live Workers AI failover steering** | Not supported | **-70.0% MAE** (`56.22 → 16.84`) | **-83.2% MAE** (`56.14 → 9.44`) |
+| **Capabilities** | Univariate, 9Q | **Univariate + Multivariate + Covariates + 103Q + AggHead + Text Steering** | **Univariate + Multivariate + Covariates + 103Q + AggHead + Text Steering** |
 
 ---
 
 ## Results
 
-![10x Less Memory Inside Cloudflare Workers 128 MiB Limit](docs/assets/memory-envelope.svg)
+![Two Chronos-3 Edge Architectures Inside Cloudflare Workers](docs/assets/c3-architectures.svg)
 
-![Faster Than Single-Core PyTorch CPU and Live Cloudflare Edge Latency](docs/assets/speed-and-edge-latency.svg)
+![Memory Footprint and Speed: Chronos-3 vs Chronos-2 Inside Cloudflare Workers](docs/assets/c3-memory-latency.svg)
 
-![Full 120M Accuracy Across All 224 Public Benchmarks](docs/assets/accuracy-224-tasks.svg)
+![43-Task Accuracy: Chronos-3 Beats Chronos-2 With Zero FP32 Quantization Drift](docs/assets/c3-accuracy-vs-c2.svg)
+
+![Live Cloudflare Edge Text Steering via Workers AI](docs/assets/c3-workers-ai-steering.svg)
 
 ---
 
-## How It Works
+## Key Engineering Choices
 
-![How a 120M Transformer Runs Resident in 95.9 MB of WASM SIMD](docs/assets/architecture-c2edge30.svg)
+1. **Why 2 Workers for `chronos-3-small` instead of 4-bit quantization.**
+   Empirical 43-task testing showed that pushing `chronos-3-small` (156M) into one 128 MiB Worker via 4-bit FFN quantization degraded `fev-bench` SQL by `+6.08%` and MASE by `+12.73%` (worst single task `+40.80%`). Splitting the 12-layer encoder cleanly at layer 7 across two Workers connected via a private Cloudflare **Service Binding** keeps pure `FP16` I/O + `Q8_G64` weights everywhere (zero 4-bit!), preserves full multi-row `GroupSelfAttention` + `TextPrefix` + `AggregationHead` + all 103 quantiles, stays under `95.1 MB` per isolate, and matches upstream PyTorch FP32 within **`-0.02%`** geomean SQL (`+0.40%` worst task). *(Larger `chronos-3-base` at 473M requires 192+ MB even at 4-bit stripped and does not fit a 1–2 Worker budget.)*
 
-Five engineering choices make the full 120M model fit in 95.9 MB and outperform PyTorch CPU without losing accuracy:
+2. **Native Cloudflare Workers AI text steering without a separate embedder Worker.**
+   Chronos-3's text checkpoints expect hidden-state vectors from `Qwen/Qwen3-Embedding-0.6B` (L2 norm `~95–100`). Cloudflare Workers AI hosts `@cf/qwen/qwen3-embedding-0.6b` directly on the platform via `env.AI.run(...)`, returning unit-normalized (`norm = 1.0`) 1024-dim vectors. Rescaling those vectors by `× 95.0` recovers **~92%** of the full GPU text-steering benefit directly inside the Worker (`-83.2%` MAE on Amazon's official cloud failover benchmark on live Cloudflare Edge!) with zero external GPUs or extra embedder deployments. Callers who already compute upstream `last_hidden_state` slots externally can also pass pre-embedded FP16 vectors (`steering.embeds`) for exact upstream parity.
 
-1. **A bespoke 119 KiB WASM engine specialized to one model.**
-   Instead of shipping a general-purpose ML runtime, [`engine/src/c2edge30.rs`](engine/src/c2edge30.rs) hardcodes every `amazon/chronos-2` dimension (`12 layers, D=768, FF=3072, patch=16, 9 deciles`) and computes every tensor's byte offset at compile time (`const usize`). There is no header parser, no dynamic shape dispatch, and no per-layer heap allocation. Activations run through a **32-token micro-batched scratch arena** with L2-tiled 4-query head-major attention, keeping total working RAM flat at **6.5 MB** even at `8,192` context / `1,024` horizon.
-
-2. **Why WebAssembly beats PyTorch CPU on typical forecasts.**
-   For `1–512` step histories, transformer inference is memory-bandwidth bound, not FLOP bound. Streaming `88.7 MB` of packed weights moves **5.4× fewer bytes** than FP32 (`478 MB`), eliminates Python/PyTorch dispatch overhead, and drops 12 matrix multiplies via exact `O @ V` fusion. Custom 16-token WASM SIMD128 micro-kernels (`i32x4_dot_i16x8`) run **1.11×–1.42× faster** than single-core PyTorch OpenBLAS FP32 across 3,800 public benchmark forecasts. *(At `8,192 / 1,024`, quadratic attention FLOPs dominate and PyTorch OpenBLAS is slightly faster: `1.38 s` vs `1.67 s`.)*
-
-3. **Zero 4-bit quantization, zero calibration data.**
-   Standard 4-bit quantization degrades Chronos-2 on spiky and high-dynamic-range series, while switching to Amazon's smaller 28M `chronos-2-small` drops accuracy by `+4%` to `+14%`. Instead, [`model/pack.py`](model/pack.py) assigns precision purely by structural sensitivity with zero calibration data:
-   - Tiny I/O boundary heads & all norms/biases stay in **FP32** (`3.1 MB`).
-   - Large I/O MLPs use **IEEE FP16** (`9.4 MB`), decoded branchlessly on the fly in SIMD with zero RAM expansion.
-   - The 17 most sensitive encoder projections (all 12 `V` matrices, `L0/L1/L11` FFN `wi`, and `L11` `ov`/`wo`) use **`Q8_G64`** (`15.3 MB`).
-   - The remaining 67 encoder projections use **split-plane 6-bit (`Q6_G64`: `low4 + high2`)** (`60.8 MB`), fitted with 3-iteration closed-form alternating least-squares per 64 weights and unpacked with zero byte shuffles in WASM SIMD128.
-
-4. **Two exact weight-space transforms (zero accuracy loss in FP32).**
-   - **Diagonal-split exact `O @ V` fusion:** For univariate series, Chronos-2's group-attention softmax has a single active key, so attention weights are identically `1.0`. The exporter multiplies `M = O @ V` exactly in FP64 (eliminating 12 matrices), pulls out the 768-element diagonal into **FP32** (`36 KB` total — capturing ~25% of matrix energy), and quantizes only the smooth off-diagonal `M − diag(M)`.
-   - **Free FFN neuron sorting:** Because `W_o · ReLU(W_i · x)` is invariant to permuting hidden neurons, sorting the 3,072 neurons by ascending `max(|W_o[:, j]|)` clusters outlier columns into shared 64-element quantization blocks — cutting `W_o` quantization error by up to **19%** at `0` bytes and `0` runtime cycles.
-
-5. **Zero-copy BYOB streaming from Cloudflare R2.**
-   Buffering an `88.7 MB` model in JS heap before copying to WASM blows past Cloudflare Workers' 128 MiB isolate ceiling. On cold start, [`worker/handler.mjs`](worker/handler.mjs) streams the single R2 object through a reused `128 KiB` BYOB buffer straight into `WebAssembly.Memory` while verifying `SHA-256` incrementally (`1.03 s` cold on live edge, `0` R2 reads on every warm request after).
+3. **Compile-time static layout & tiled scratch arena.**
+   [`engine/src/chronos3.rs`](engine/src/chronos3.rs) compiles three feature-gated WASM SIMD128 targets (`c3-mini`, `c3-small-front`, `c3-small-back`) with compile-time byte offsets verified by `const` assertions, neuron-sorted SiLU FFNs, split `TimeRoPE` (even dim pairs) + `SeriesPhase` (odd dim pairs), streamed `TILE=32` patch embedding + attention, and zero-copy BYOB streaming from Cloudflare R2 (`128 KiB` reused buffer + incremental `crypto.DigestStream('SHA-256')`).
 
 ---
 
@@ -61,72 +57,93 @@ Five engineering choices make the full 120M model fit in 95.9 MB and outperform 
 Requires Linux x86-64 (or macOS/ARM64 for local builds), Node.js 22+, Python 3.12, and Rust via `rustup` with `wasm32-unknown-unknown`.
 
 ```sh
-./scripts/bootstrap.sh   # downloads pinned amazon/chronos-2, packs 88.7 MB weights, builds 119 KiB WASM
-npm test                 # runs Worker, ABI, and 8,192/1,024 memory tests
-npm run serve            # starts local workerd on http://127.0.0.1:8787
+# 1. Create Python 3.12 venv with Chronos-3 packing deps (torch, safetensors, huggingface_hub, numpy)
+python3.12 -m venv .cache/venv-c3
+.cache/venv-c3/bin/pip install torch safetensors huggingface_hub numpy
+
+# 2. Download pinned amazon/chronos-3-{mini,small} checkpoints and pack deterministic C3EDGE01 artifacts
+npm run pack
+
+# 3. Build all WASM SIMD128 targets and run full unit + integration tests
+npm run build
+npm test
+
+# 4. Serve locally in workerd:
+npm run serve         # Architecture 1: chronos-3-mini (1-Worker) on http://127.0.0.1:8787
+npm run serve:small   # Architecture 2: chronos-3-small (2-Worker Service Binding) on http://127.0.0.1:8791
 ```
 
-Run a forecast:
+---
+
+## HTTP API
+
+Both `chronos-3-mini` (1-Worker) and `chronos-3-small-front` (2-Worker Service Binding) expose the exact same HTTP contract (`GET /health` and `POST /forecast`):
+
+### 1. Univariate Forecast (Drop-In Backwards-Compatible With Chronos-2)
 
 ```sh
 curl -sS http://127.0.0.1:8787/forecast \
   -H 'Content-Type: application/json' \
-  -d '{"history":[10,12,11,13,15,14,10,12,11,13,15,14,10,12,11,13,15],"horizon":7}'
+  -d '{
+    "history": [100, 104, 108, 110, 107, 103, 99, 97, 100, 105, 110, 113],
+    "horizon": 12
+  }'
 ```
 
-### HTTP API
+Returns `{"quantiles": [0.1, ..., 0.9], "values": [[...], ...]}`. Pass `"quantiles": "all"` for all **103** native non-crossing quantiles (`0.001..0.999`), or any ascending subset (e.g. `[0.05, 0.5, 0.95]`). Pass `"mode": "accurate"` to enable Chronos-3 test-time augmentation (`context_upsampling` + `symmetric_averaging`).
 
-- `GET /health` — liveness check (`{"status":"ok"}`); does not load model weights (`1 ms` startup).
-- `POST /forecast` — accepts `{"history": [...], "horizon": N}` (`application/json`, `≤ 256 KiB`):
-  - `history`: **1–8,192** finite float32 values (`null` supported for missing observations; at least one observed value required).
-  - `horizon`: integer in **1–1,024**.
-  - Returns `{"quantiles": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], "values": [[...], ...]}` (raw native model outputs; no post-processing).
-
----
-
-## Deploy to Cloudflare Workers + R2
-
-Requires a Cloudflare Workers Paid plan (`[limits] cpu_ms = 30000` for `8,192`-context requests) and R2 enabled on your account.
+### 2. Multivariate + Known-Future Covariates + Native `AggregationHead`
 
 ```sh
-# 1. Create a private R2 bucket and upload the packed 88.7 MB weight file
-key=$(node -p 'require("./worker/generated/artifact.json").key')
-cf r2 buckets create-by-name chronos-2-artifacts
-cf r2 buckets objects upload "$key" \
-  --bucket-name chronos-2-artifacts \
-  --content-type application/octet-stream \
-  --file ".cache/artifacts/$key"
-
-# 2. Configure your route / access policy in wrangler.toml, then deploy
-npx wrangler deploy
+curl -sS http://127.0.0.1:8787/forecast \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "series": [
+      [50, 55, 60, 58, 52, 46, 42, 45],
+      [1.0, 0.7, 0.0, -0.7, -1.0, -0.7, 0.0, 0.7]
+    ],
+    "targets": 1,
+    "future_covariates": [null, [1.0, 0.7, 0.0, -0.7]],
+    "horizon": 4,
+    "aggregation": true
+  }'
 ```
 
-See [docs/deployment.md](docs/deployment.md) for Wrangler R2 upload commands and production notes.
+Returns `values` plus `aggregations: { "sum": [...], "max": [...], "min": [...] }` over the requested quantiles.
 
----
-
-## Reproducing Benchmarks
+### 3. Natural-Language Text Steering (Cloudflare Workers AI `@cf/qwen/qwen3-embedding-0.6b`)
 
 ```sh
-# 43-task + 8-synthetic fast validation suite in local workerd (~75 s)
-npm run evaluate
-
-# Full 224-task public benchmarks (Chronos-II + fev-bench + GIFT-Eval)
-.cache/venv/bin/python campaigns/rfc5/run_official.py --context 512  --series-limit 16 --window-limit 1 --cpu 8 --output .cache/c2edge30/official-512
-.cache/venv/bin/python campaigns/rfc5/run_official.py --context 8192 --series-limit 1  --window-limit 1 --cpu 8 --output .cache/c2edge30/official-8192
-
-# Regenerate README SVG charts
-python3 scripts/generate-charts.py
+curl -sS https://<your-worker-route>/forecast \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "history": [...],
+    "horizon": 576,
+    "steering": {
+      "statements": [
+        {
+          "type": "level_shift",
+          "sentence": "a temporary negative level shift, occurring at 1152 steps before the forecast window, returning to the previous baseline 144 steps into the forecast window, coming back steadily over 36 steps, with a height about 0.37 of the context range.",
+          "episodes": [[-1152, 179]]
+        }
+      ]
+    }
+  }'
 ```
+
+Also accepts a shorthand `{"steering": {"text": "...", "value_hints": [80.0], "floor": 0.0}}` or pre-embedded upstream `Qwen3-Embedding-0.6B` vectors via `{"steering": {"embeds": [{"slots": N, "f16_b64": "..."}], "row_tags": [...], "scale_hints": [...]}}`.
 
 ---
 
-## Reference Docs
+## Deploy to Cloudflare Workers + R2 + Workers AI
 
-- [Model Artifact & Memory Layout](docs/model-artifact.md) — exact byte layout, mixed-precision split, and weight transforms
-- [Cloudflare Workers Deployment Guide](docs/deployment.md) — R2 setup, Wrangler deployment, and live edge numbers
-- [Full 224-Task Benchmark & Edge Verification Report](docs/results/2026-12-04-c2edge30-m2-qualification.md) — complete suite tables, paired CPU timings, and live soak results
+See [`docs/deployment.md`](docs/deployment.md) for complete setup instructions for both the 1-Worker (`wrangler.toml`) and 2-Worker Service Binding (`wrangler.small-back.toml` + `wrangler.small-front.toml`) deployments.
 
-## License
+---
 
-Apache-2.0 — see [LICENSE](LICENSE). Model weights are not redistributed; `model/fetch.py` downloads the pinned Apache-2.0 `amazon/chronos-2` checkpoint directly from Hugging Face and verifies its SHA-256 digests against [model/lock.json](model/lock.json).
+## Documentation & Licenses
+
+- **Cloudflare Workers deployment:** [`docs/deployment.md`](docs/deployment.md)
+- **Packed artifact formats (`C3EDGE01` / `C3SHARD1`) & static layouts:** [`docs/model-artifact.md`](docs/model-artifact.md)
+- **Full qualification & live Cloudflare Edge receipt:** [`docs/results/2026-12-05-chronos-3-qualification.md`](docs/results/2026-12-05-chronos-3-qualification.md)
+- **Licenses:** Code in this repository is licensed under [Apache-2.0](LICENSE). Model weights are not redistributed here; `amazon/chronos-3-mini` and `amazon/chronos-3-small` are Apache-2.0 licensed by Amazon.

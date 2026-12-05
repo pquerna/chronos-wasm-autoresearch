@@ -5,7 +5,10 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["c2edge30"]
+default = ["c3-mini"]
+c3-mini = []
+c3-small-front = []
+c3-small-back = []
 c2edge30 = []
 benchmark = []
 float-matrices = ["benchmark"]

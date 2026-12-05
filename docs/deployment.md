@@ -1,49 +1,94 @@
-# Cloudflare Workers Deployment
+# Cloudflare Workers Deployment (Chronos-3)
 
-`workerd.capnp` binds a local read-only disk service (`ARTIFACT_DISK`) for offline inference and benchmarking on loopback (`127.0.0.1:8787`). `wrangler.toml` binds a private Cloudflare R2 bucket as `ARTIFACTS`. Both configurations run the exact same Worker ([`worker/handler.mjs`](../worker/handler.mjs)) and `119 KiB` WASM SIMD module. The bucket stores static model weights only — one R2 read on isolate cold start, zero warm R2 reads per forecast, and zero external inference calls.
+This repository ships two production Cloudflare Workers architectures sharing one unified Rust/WASM SIMD128 engine ([`engine/src/chronos3.rs`](../engine/src/chronos3.rs)) and Worker handler ([`worker/chronos3-handler.mjs`](../worker/chronos3-handler.mjs)):
 
-## 1. Build the WASM Engine and Weight Artifact
+- **Architecture 1 (`wrangler.toml`):** Single all-in-one Worker running `amazon/chronos-3-mini` (46M, `55.76 MB` weights, `63.4 MB` peak WASM RAM) with R2 + optional Workers AI (`@cf/qwen/qwen3-embedding-0.6b`).
+- **Architecture 2 (`wrangler.small-back.toml` + `wrangler.small-front.toml`):** Two-Worker sharded pipeline running `amazon/chronos-3-small` (156M, `84.94 MB` + `84.39 MB` pure `Q8_G64` weights, `< 95.1 MB` peak RAM per isolate) connected via a private Cloudflare **Service Binding** (`CHRONOS_BACK`).
+
+Local `workerd.capnp` (Architecture 1 on `127.0.0.1:8787`) and `workerd-small.capnp` (Architecture 2 with real local Service Binding on `127.0.0.1:8791`) bind a local read-only disk service (`ARTIFACT_DISK`) for offline testing. Production configs bind a private Cloudflare R2 bucket as `ARTIFACTS` — one R2 read on isolate cold start, zero warm R2 reads per forecast.
+
+---
+
+## 1. Pack Weights and Build WASM Binaries
 
 ```sh
-./scripts/bootstrap.sh   # downloads pinned amazon/chronos-2, packs 88.7 MB weights, builds WASM
-npm test
+npm run pack    # downloads pinned amazon/chronos-3-{mini,small} & packs C3EDGE01 binaries
+npm run build   # builds Chronos-2 + all 3 Chronos-3 WASM SIMD128 targets
+npm test        # runs Worker, ABI, Service Binding, and 8,192/1,024 memory tests
 ```
 
-## 2. Create a Private R2 Bucket and Upload the Artifact
+---
 
-Enable R2 once in the Cloudflare Dashboard, then create a bucket and upload the content-addressed artifact using the exact `key` written to `worker/generated/artifact.json`:
+## 2. Create a Private R2 Bucket and Upload Artifacts
+
+Enable R2 once in the Cloudflare Dashboard, create a bucket, and upload the content-addressed artifact(s) using the exact `key` written into `worker/generated/artifact-c3-*.json`:
 
 ```sh
-key=$(node -p 'require("./worker/generated/artifact.json").key')
+# Create bucket (using cf CLI)
+cf r2 buckets create-by-name chronos-3-artifacts
 
-# Using Cloudflare CLI (cf):
-cf r2 buckets create-by-name chronos-2-artifacts
-cf r2 buckets objects upload "$key" \
-  --bucket-name chronos-2-artifacts \
+# Architecture 1 (chronos-3-mini):
+key_mini=$(node -p 'require("./worker/generated/artifact-c3-mini.json").key')
+cf r2 buckets objects upload "$key_mini" \
+  --bucket-name chronos-3-artifacts \
   --content-type application/octet-stream \
-  --file ".cache/artifacts/$key"
+  --file ".cache/artifacts/$key_mini"
 
-# Or using Wrangler:
-npx wrangler r2 bucket create chronos-2-artifacts
-npx wrangler r2 object put "chronos-2-artifacts/$key" \
-  --file ".cache/artifacts/$key" --remote
+# Architecture 2 (chronos-3-small front & back shards):
+for f in worker/generated/artifact-c3-small-front.json worker/generated/artifact-c3-small-back.json; do
+  key=$(node -p "require('./$f').key")
+  cf r2 buckets objects upload "$key" \
+    --bucket-name chronos-3-artifacts \
+    --content-type application/octet-stream \
+    --file ".cache/artifacts/$key"
+done
 ```
 
-## 3. Deploy the Worker
+---
 
-Configure a route or access policy in [`wrangler.toml`](../wrangler.toml) (public `workers_dev` is disabled by default; keep `[limits] cpu_ms = 30000` for `8,192`-context requests, which requires the Workers Paid plan):
+## 3. Deploy
+
+All checked-in Wrangler configs keep `workers_dev = false` and `preview_urls = false` by default so no unauthenticated public endpoint is exposed accidentally. Attach a route or Cloudflare Access policy before enabling public traffic. Keep `[limits] cpu_ms = 30000` (Workers Paid plan) for `8,192`-context and `mode: "accurate"` requests.
+
+### Architecture 1 — Single All-in-One Worker (`chronos-3-mini`)
 
 ```sh
-npx wrangler deploy
+npx wrangler deploy -c wrangler.toml
 ```
 
-## Measured Live Edge Behavior
+### Architecture 2 — Two-Worker Sharded Pipeline (`chronos-3-small`)
 
-Verified on Cloudflare Workers Paid (`limits.cpu_ms = 30000`) with single-object R2 BYOB streaming:
+Deploy the **private back shard first** (no public trigger needed — only reachable via the Service Binding), then deploy the front shard:
 
-- **Worker startup:** `1–3 ms` (weights load lazily on the first `/forecast`; `GET /health` allocates `0 B` of WASM memory).
-- **Single-object R2 cold load (`88.7 MB` BYOB stream + SHA-256 verification):** **`1,029 ms`**, `1` R2 read cold, **`0` R2 reads warm**.
-- **Peak WASM linear memory (constant through `8,192 / 1,024`):** **`95.88 MB`** (`95,879,168` bytes) — `38.3 MB` below Cloudflare's `128 MiB` (`134.2 MB`) hard wall.
-- **Warm end-to-end HTTPS latency:** `261 ms` p50 (`330 ms` p95) for `512 / 64`, `617 ms` (`674 ms` p95) for `512 / 1,024`, `4,813 ms` (`5,218 ms` p95) for `8,192 / 1,024`; bit-exact `0.0` diff vs local `workerd` and `0` OOMs across 120 consecutive live edge requests.
+```sh
+npx wrangler deploy -c wrangler.small-back.toml
+npx wrangler deploy -c wrangler.small-front.toml
+```
 
-See [`docs/results/2026-12-04-c2edge30-m2-qualification.md`](results/2026-12-04-c2edge30-m2-qualification.md) for the full benchmark and soak tables.
+Both `wrangler.toml` and `wrangler.small-front.toml` include `[ai] binding = "AI"` for native natural-language text steering via `@cf/qwen/qwen3-embedding-0.6b`. If you do not use text steering (or supply pre-embedded `steering.embeds`), the `[ai]` binding is optional and never invoked.
+
+---
+
+## Measured Live Cloudflare Edge Behavior
+
+Verified live on Cloudflare Workers Paid (`limits.cpu_ms = 30000`) with single-object R2 BYOB streaming, Service Binding RPC, and live Workers AI (`@cf/qwen/qwen3-embedding-0.6b`):
+
+### Architecture 1: `chronos-3-mini` (1 Worker, 46M)
+
+- **Upload / Startup:** `226.0 KiB` (`63.0 KiB` gzip), **`1 ms`** startup (`GET /health` allocates `0 B` of WASM RAM).
+- **Cold R2 BYOB stream load (`55.8 MB` + SHA-256 + first `512/64` forecast):** **`1,716 ms`**, `1` cold R2 read, `0` warm R2 reads.
+- **Peak WASM linear memory (`8,192 / 1,024 + AggHead`):** **`63.44 MB`** (`70.8 MB` below the `128 MiB` wall).
+- **Warm end-to-end HTTPS p50:** **`136 ms`** (`168/64`), **`147 ms`** (`512/64`), **`378 ms`** (`512/1024`), **`1,895 ms`** (`8,192/1,024`), **`176 ms`** (`mv 3×128/32`), **`432 ms`** (`168/64 accurate` TTA).
+- **Bit-exact parity vs local `workerd`:** **`0.0`** max abs diff; **`20/20`** consecutive warm soak OK (`0` OOMs).
+- **Live Workers AI failover steering:** **`-70.0%` MAE** (`56.22 → 16.84`; `436 ms` Workers AI RTT).
+
+### Architecture 2: `chronos-3-small` (2 Workers via Service Binding, 156M)
+
+- **Upload / Startup:** Front `174.3 KiB` (`51.8 KiB` gz, **`2 ms`**) + Back `181.5 KiB` (`53.1 KiB` gz, **`1 ms`**, private).
+- **Cold dual-R2 BYOB stream load (`84.9 + 84.4 MB` + SHA-256 + first `512/64`):** **`4,384 ms`** (`0` warm R2 reads thereafter).
+- **Peak WASM linear memory (`8,192 / 1,024 + AggHead`):** **`94.37 MB` front / `95.09 MB` back** (`~39 MB` below the `128 MiB` wall on each isolate).
+- **Warm end-to-end HTTPS p50:** **`228 ms`** (`168/64`, `28.7 KB` handoff), **`329 ms`** (`512/64`, `60.3 KB`), **`948 ms`** (`512/1024`, `151.6 KB`), **`6,987 ms`** (`8,192/1,024`, `874.4 KB`), **`412 ms`** (`mv 3×128/32`, `63.2 KB`), **`1,046 ms`** (`168/64 accurate` TTA).
+- **Bit-exact parity vs local `workerd`:** **`0.0`** max abs diff; **`20/20`** consecutive warm soak OK (`0` OOMs).
+- **Live Workers AI failover steering:** **`-83.2%` MAE** (`56.14 → 9.44`; `485 ms` Workers AI RTT).
+
+See [`docs/results/2026-12-05-chronos-3-qualification.md`](results/2026-12-05-chronos-3-qualification.md) for full tables.
