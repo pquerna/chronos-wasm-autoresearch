@@ -441,6 +441,130 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
+#[cfg(feature = "c3-mini")]
+fn q12_tile_quads_add<const IN: usize, const OUT: usize, const QUADS: usize>(
+    s_base: *const f32,
+    q_base: *const i16,
+    xp: *const i16,
+    x_scales: &[f32],
+    y: &mut [f32],
+) {
+    let ng = IN / 64;
+    for r in 0..OUT {
+        let mut acc = [f32x4_splat(0.0); QUADS];
+        unsafe {
+            let rs_ptr = s_base.add(r * ng);
+            let rq_ptr = q_base.add(r * IN);
+            for g in 0..ng {
+                let w_scale_v = f32x4_splat(*rs_ptr.add(g));
+                let gp = rq_ptr.add(g * 64);
+                let w0 = v128_load(gp.cast());
+                let w1 = v128_load(gp.add(8).cast());
+                let w2 = v128_load(gp.add(16).cast());
+                let w3 = v128_load(gp.add(24).cast());
+                let w4 = v128_load(gp.add(32).cast());
+                let w5 = v128_load(gp.add(40).cast());
+                let w6 = v128_load(gp.add(48).cast());
+                let w7 = v128_load(gp.add(56).cast());
+                let col_off = g * 64;
+                for qb in 0..QUADS {
+                    let bt = qb * 4;
+                    let s0 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(bt * IN + col_off));
+                    let s1 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add((bt + 1) * IN + col_off));
+                    let s2 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add((bt + 2) * IN + col_off));
+                    let s3 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add((bt + 3) * IN + col_off));
+                    acc[qb] = f32x4_add(
+                        acc[qb],
+                        f32x4_mul(f32x4_convert_i32x4(hsum4_i32x4(s0, s1, s2, s3)), w_scale_v),
+                    );
+                }
+            }
+            for qb in 0..QUADS {
+                let bt = qb * 4;
+                let xs = v128_load(x_scales.as_ptr().add(bt).cast());
+                let v = f32x4_mul(acc[qb], xs);
+                y[bt * OUT + r] += f32x4_extract_lane::<0>(v);
+                y[(bt + 1) * OUT + r] += f32x4_extract_lane::<1>(v);
+                y[(bt + 2) * OUT + r] += f32x4_extract_lane::<2>(v);
+                y[(bt + 3) * OUT + r] += f32x4_extract_lane::<3>(v);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn q12_tile_tail_add<const IN: usize, const OUT: usize>(
+    s_base: *const f32,
+    q_base: *const i16,
+    xp: *const i16,
+    x_scales: &[f32],
+    rem: usize,
+    y: &mut [f32],
+) {
+    let ng = IN / 64;
+    for r in 0..OUT {
+        let mut acc = [0.0f32; 3];
+        unsafe {
+            let rs_ptr = s_base.add(r * ng);
+            let rq_ptr = q_base.add(r * IN);
+            for g in 0..ng {
+                let w_scale = *rs_ptr.add(g);
+                let gp = rq_ptr.add(g * 64);
+                let w0 = v128_load(gp.cast());
+                let w1 = v128_load(gp.add(8).cast());
+                let w2 = v128_load(gp.add(16).cast());
+                let w3 = v128_load(gp.add(24).cast());
+                let w4 = v128_load(gp.add(32).cast());
+                let w5 = v128_load(gp.add(40).cast());
+                let w6 = v128_load(gp.add(48).cast());
+                let w7 = v128_load(gp.add(56).cast());
+                let col_off = g * 64;
+                for t in 0..rem {
+                    let s = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(t * IN + col_off));
+                    let d = (i32x4_extract_lane::<0>(s) + i32x4_extract_lane::<1>(s))
+                        + (i32x4_extract_lane::<2>(s) + i32x4_extract_lane::<3>(s));
+                    acc[t] += (d as f32) * w_scale;
+                }
+            }
+        }
+        for t in 0..rem {
+            y[t * OUT + r] += acc[t] * x_scales[t];
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn q12_mat_add_prepared<const IN: usize, const OUT: usize>(
+    w_scales: &[f32],
+    w_vals: &[i16],
+    qt: &QuantTile,
+    n: usize,
+    y: &mut [f32],
+) {
+    let s_base = w_scales.as_ptr();
+    let q_base = w_vals.as_ptr();
+    let mut token = 0;
+    while token < n {
+        let rem = n - token;
+        let xp = qt.vals[token * IN..].as_ptr();
+        let x_scales = &qt.scales[token..];
+        let yp = &mut y[token * OUT..];
+        if rem >= 16 {
+            q12_tile_quads_add::<IN, OUT, 4>(s_base, q_base, xp, x_scales, yp);
+            token += 16;
+        } else if rem >= 8 {
+            q12_tile_quads_add::<IN, OUT, 2>(s_base, q_base, xp, x_scales, yp);
+            token += 8;
+        } else if rem >= 4 {
+            q12_tile_quads_add::<IN, OUT, 1>(s_base, q_base, xp, x_scales, yp);
+            token += 4;
+        } else {
+            q12_tile_tail_add::<IN, OUT>(s_base, q_base, xp, x_scales, rem, yp);
+            break;
+        }
+    }
+}
+
 #[inline(always)]
 fn add_slice(dst: &mut [f32], src: &[f32]) {
     let n = dst.len();
@@ -1657,7 +1781,13 @@ impl RunMeta {
 // --- Encoder Layer Execution ---
 
 #[inline(never)]
-fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
+fn run_encoder_layers(
+    w: &[u8],
+    meta: &RunMeta,
+    s: &mut Scratch,
+    #[cfg(feature = "c3-mini")] group_ov_vals: &[i16],
+    #[cfg(feature = "c3-mini")] group_ov_scales: &[f32],
+) -> usize {
     let n_rows = meta.n_rows;
     let total_tokens = meta.total_tokens;
     let f = meta.num_out_patches;
@@ -1871,17 +2001,34 @@ fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
 
         // 2. GroupSelfAttention
         if n_rows == 1 {
-            // Exact univariate shortcut (layers.py:428): state += o(v(norm(state))) in TILE chunks
-            let mut t = 0;
-            while t < cur_tokens {
-                let ch = (cur_tokens - t).min(TILE);
-                rms_norm_rows::<D>(w, loff + L_GRP_NORM, &s.state[t * D..(t + ch) * D], ch, &mut s.norm[..ch * D]);
-                s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-                q8_mat_prepared::<D, D>(w, loff + L_GRP_V, &s.qt, ch, &mut s.tmp[..ch * D]);
-                s.qt.prepare::<D>(&s.tmp[..ch * D], ch);
-                q8_mat_prepared::<D, D>(w, loff + L_GRP_O, &s.qt, ch, &mut s.norm[..ch * D]);
-                add_slice(&mut s.state[t * D..(t + ch) * D], &s.norm[..ch * D]);
-                t += ch;
+            // Exact univariate shortcut (layers.py:428): state += (O @ V)(norm(state)) in TILE chunks
+            #[cfg(feature = "c3-mini")]
+            {
+                let ng = D / 64;
+                let ov_vals = &group_ov_vals[li * D * D..(li + 1) * D * D];
+                let ov_scales = &group_ov_scales[li * D * ng..(li + 1) * D * ng];
+                let mut t = 0;
+                while t < cur_tokens {
+                    let ch = (cur_tokens - t).min(TILE);
+                    rms_norm_rows::<D>(w, loff + L_GRP_NORM, &s.state[t * D..(t + ch) * D], ch, &mut s.norm[..ch * D]);
+                    s.qt.prepare::<D>(&s.norm[..ch * D], ch);
+                    q12_mat_add_prepared::<D, D>(ov_scales, ov_vals, &s.qt, ch, &mut s.state[t * D..(t + ch) * D]);
+                    t += ch;
+                }
+            }
+            #[cfg(not(feature = "c3-mini"))]
+            {
+                let mut t = 0;
+                while t < cur_tokens {
+                    let ch = (cur_tokens - t).min(TILE);
+                    rms_norm_rows::<D>(w, loff + L_GRP_NORM, &s.state[t * D..(t + ch) * D], ch, &mut s.norm[..ch * D]);
+                    s.qt.prepare::<D>(&s.norm[..ch * D], ch);
+                    q8_mat_prepared::<D, D>(w, loff + L_GRP_V, &s.qt, ch, &mut s.tmp[..ch * D]);
+                    s.qt.prepare::<D>(&s.tmp[..ch * D], ch);
+                    q8_mat_prepared::<D, D>(w, loff + L_GRP_O, &s.qt, ch, &mut s.norm[..ch * D]);
+                    add_slice(&mut s.state[t * D..(t + ch) * D], &s.norm[..ch * D]);
+                    t += ch;
+                }
             }
         } else {
             // Full multi-row GroupSelfAttention with SeriesPhase!
@@ -2955,6 +3102,10 @@ struct State {
     result: Vec<f32>,
     agg_result: Vec<f32>,
     tta_pos_buf: Vec<f32>,
+    #[cfg(feature = "c3-mini")]
+    group_ov_vals: Vec<i16>,
+    #[cfg(feature = "c3-mini")]
+    group_ov_scales: Vec<f32>,
 }
 
 thread_local! {
@@ -2975,6 +3126,10 @@ thread_local! {
         result: if HAS_BACK { vec![0.0; Q * MAX_TARGET_HORIZON] } else { Vec::new() },
         agg_result: if HAS_BACK { vec![0.0; MAX_TARGETS * 3 * Q] } else { Vec::new() },
         tta_pos_buf: if VARIANT_ID == 1 { vec![0.0; Q * MAX_TARGET_HORIZON] } else { Vec::new() },
+        #[cfg(feature = "c3-mini")]
+        group_ov_vals: Vec::new(),
+        #[cfg(feature = "c3-mini")]
+        group_ov_scales: Vec::new(),
     });
 }
 
@@ -3011,6 +3166,61 @@ pub extern "C" fn finish_weights() -> i32 {
         let vid = u32::from_le_bytes(s.weights[8..12].try_into().unwrap());
         if vid != VARIANT_ID {
             return 0;
+        }
+        #[cfg(feature = "c3-mini")]
+        {
+            let ng = D / 64;
+            let scales_bytes = D * ng * 2;
+            s.group_ov_vals = vec![0i16; NUM_LAYERS * D * D];
+            s.group_ov_scales = vec![0.0f32; NUM_LAYERS * D * ng];
+            for li in 0..NUM_LAYERS {
+                let loff = OFF_LAYERS + li * LAYER_STRIDE;
+                let v_scales_base = loff + L_GRP_V;
+                let v_q_base = v_scales_base + scales_bytes;
+                let mut j0 = 0;
+                while j0 < D {
+                    let g = j0 / 64;
+                    for k in 0..D {
+                        let sc_off = v_scales_base + (k * ng + g) * 2;
+                        let sc_bits = u16::from_le_bytes(s.weights[sc_off..sc_off + 2].try_into().unwrap());
+                        let sc = f16_scale_to_f32(sc_bits);
+                        let q_off = v_q_base + k * D + j0;
+                        for c in 0..TILE {
+                            let qv = s.weights[q_off + c] as i8;
+                            s.scratch.ff_hid[c * D + k] = (qv as f32) * sc;
+                        }
+                    }
+                    s.scratch.qt.prepare::<D>(&s.scratch.ff_hid[..TILE * D], TILE);
+                    q8_mat_prepared::<D, D>(&s.weights, loff + L_GRP_O, &s.scratch.qt, TILE, &mut s.scratch.v[..TILE * D]);
+                    for c in 0..TILE {
+                        for r in 0..D {
+                            s.scratch.k[r * D + j0 + c] = s.scratch.v[c * D + r];
+                        }
+                    }
+                    j0 += TILE;
+                }
+                let ov_vals = &mut s.group_ov_vals[li * D * D..(li + 1) * D * D];
+                let ov_scales = &mut s.group_ov_scales[li * D * ng..(li + 1) * D * ng];
+                for r in 0..D {
+                    let row = &s.scratch.k[r * D..(r + 1) * D];
+                    for g in 0..ng {
+                        let grp = &row[g * 64..(g + 1) * 64];
+                        let mut mx = 0.0f32;
+                        for &v in grp {
+                            let a = v.abs();
+                            if a > mx {
+                                mx = a;
+                            }
+                        }
+                        let sc = mx / 4095.0;
+                        let inv = if sc > 0.0 { sc.recip() } else { 0.0 };
+                        ov_scales[r * ng + g] = sc;
+                        for j in 0..64 {
+                            ov_vals[r * D + g * 64 + j] = (grp[j] * inv).round().clamp(-4095.0, 4095.0) as i16;
+                        }
+                    }
+                }
+            }
         }
         s.ready = true;
         1
@@ -3118,15 +3328,16 @@ pub extern "C" fn run_forecast(
         if !ok {
             return 0;
         }
-        run_encoder_layers(&s.weights, &s.meta, &mut s.scratch);
         #[cfg(feature = "c3-mini")]
         {
+            run_encoder_layers(&s.weights, &s.meta, &mut s.scratch, &s.group_ov_vals, &s.group_ov_scales);
             run_back_stage(&s.weights, &s.meta, &mut s.scratch, &mut s.result, &mut s.agg_result);
             let n_out = n_targets * Q * horizon;
             return i32::from(s.result[..n_out].iter().all(|v| v.is_finite()));
         }
         #[cfg(all(feature = "c3-small-front", not(feature = "c3-mini")))]
         {
+            run_encoder_layers(&s.weights, &s.meta, &mut s.scratch);
             s.handoff_len = serialize_handoff(&s.meta, &s.scratch.state, &mut s.handoff);
             return i32::from(s.handoff_len > 0);
         }
@@ -3374,7 +3585,7 @@ pub extern "C" fn run_forecast_accurate(
         if !ok_pos {
             return 0;
         }
-        run_encoder_layers(&s.weights, &s.meta, &mut s.scratch);
+        run_encoder_layers(&s.weights, &s.meta, &mut s.scratch, &s.group_ov_vals, &s.group_ov_scales);
         run_back_stage(&s.weights, &s.meta, &mut s.scratch, &mut s.result, &mut s.agg_result);
 
         let all_floored = floored[..n_targets].iter().all(|&f| f);
@@ -3414,7 +3625,7 @@ pub extern "C" fn run_forecast_accurate(
         if !ok_neg {
             return 0;
         }
-        run_encoder_layers(&s.weights, &s.meta, &mut s.scratch);
+        run_encoder_layers(&s.weights, &s.meta, &mut s.scratch, &s.group_ov_vals, &s.group_ov_scales);
         run_back_stage(&s.weights, &s.meta, &mut s.scratch, &mut s.result, &mut s.agg_result);
 
         let pass_stride = Q * pass_horizon;
