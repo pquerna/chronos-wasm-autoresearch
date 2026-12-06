@@ -429,7 +429,8 @@ fn read_f32_le(w: &[u8], off: usize) -> f32 {
 /// Fast SIMD exp(x) for x <= 0: max rel error < 3e-7 on [-88, 0].
 #[inline(always)]
 fn fast_exp_neg_x4(x: v128) -> v128 {
-    let clamped = f32x4_max(x, f32x4_splat(-87.33654));
+    let min_v = f32x4_splat(-87.33654);
+    let clamped = f32x4_pmax(min_v, x);
     let log2e = f32x4_splat(1.442_695_040_888_963_4);
     let n_f = f32x4_nearest(f32x4_mul(clamped, log2e));
     let r = f32x4_sub(
@@ -444,10 +445,9 @@ fn fast_exp_neg_x4(x: v128) -> v128 {
     p = f32x4_add(f32x4_mul(p, r), f32x4_splat(5.0e-1));
     p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.0));
     p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.0));
-    let ni = i32x4_trunc_sat_f32x4(n_f);
-    let pow2 = i32x4_shl(i32x4_add(ni, i32x4_splat(127)), 23);
+    let pow2 = i32x4_shl(f32x4_add(n_f, f32x4_splat(12583039.0)), 23);
     let res = f32x4_mul(p, pow2);
-    v128_and(res, f32x4_gt(x, f32x4_splat(-87.33654)))
+    v128_and(res, f32x4_gt(x, min_v))
 }
 
 #[inline(always)]
@@ -464,7 +464,7 @@ fn softplus_x4(x: v128) -> v128 {
     p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0 / 3.0));
     p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0));
     let ln1p_u = f32x4_mul(f32x4_mul(f32x4_splat(2.0), z), p);
-    f32x4_add(f32x4_max(x, zero), ln1p_u)
+    f32x4_add(f32x4_pmax(x, zero), ln1p_u)
 }
 
 #[inline(never)]
@@ -496,7 +496,7 @@ fn silu_inplace(x: &mut [f32]) {
 fn sinh_x4(x: v128) -> v128 {
     let abs_x = f32x4_abs(x);
     let sign_x = v128_and(x, i32x4_splat(i32::MIN));
-    let clamped = f32x4_min(abs_x, f32x4_splat(87.0));
+    let clamped = f32x4_pmin(abs_x, f32x4_splat(87.0));
     let e_neg = fast_exp_neg_x4(f32x4_neg(clamped));
     let exp_abs = f32x4_div(f32x4_splat(1.0), e_neg);
     let large = f32x4_mul(f32x4_splat(0.5), f32x4_sub(exp_abs, e_neg));
@@ -507,7 +507,7 @@ fn sinh_x4(x: v128) -> v128 {
     p = f32x4_add(f32x4_mul(p, x2), f32x4_splat(1.0 / 6.0));
     let small = f32x4_add(abs_x, f32x4_mul(f32x4_mul(abs_x, x2), p));
     let mag = v128_bitselect(small, large, f32x4_lt(abs_x, f32x4_splat(0.5)));
-    v128_or(sign_x, mag)
+    v128_or(v128_or(sign_x, mag), f32x4_ne(x, x))
 }
 
 #[inline(always)]
@@ -917,6 +917,44 @@ fn rms_norm_inplace_head(w: &[u8], norm_off: usize, head: &mut [f32], scale_mult
     }
 }
 
+#[cfg(feature = "c3-mini")]
+#[inline(always)]
+fn rms_norm_rope_head_copy(
+    w: &[u8],
+    norm_off: usize,
+    src_head: &[f32],
+    dst_head: &mut [f32],
+    cos_h: &[f32],
+    sin_h: &[f32],
+    scale_mult: f32,
+) {
+    let half = HEAD_DIM / 2;
+    debug_assert!(src_head.len() >= HEAD_DIM && dst_head.len() >= HEAD_DIM && cos_h.len() >= half && sin_h.len() >= half);
+    let gp = w[norm_off..norm_off + HEAD_DIM * 4].as_ptr();
+    let sp = src_head.as_ptr();
+    let dp = dst_head.as_mut_ptr();
+    let cp = cos_h.as_ptr();
+    let snp = sin_h.as_ptr();
+    let ss = dot_simd::<HEAD_DIM>(sp, sp);
+    let inv = f32x4_splat((ss / (HEAD_DIM as f32) + EPS).sqrt().recip() * scale_mult);
+    unsafe {
+        for j in (0..half).step_by(4) {
+            let x1 = f32x4_mul(
+                f32x4_mul(v128_load(sp.add(j).cast()), inv),
+                v128_load(gp.add(j * 4).cast()),
+            );
+            let x2 = f32x4_mul(
+                f32x4_mul(v128_load(sp.add(j + half).cast()), inv),
+                v128_load(gp.add((j + half) * 4).cast()),
+            );
+            let c = v128_load(cp.add(j).cast());
+            let s = v128_load(snp.add(j).cast());
+            v128_store(dp.add(j).cast(), f32x4_sub(f32x4_mul(x1, c), f32x4_mul(x2, s)));
+            v128_store(dp.add(j + half).cast(), f32x4_add(f32x4_mul(x2, c), f32x4_mul(x1, s)));
+        }
+    }
+}
+
 // --- Quantization & Matmul Kernels (FP16, Q8_G64, Q6_G64) ---
 
 const QT_GRP_STRIDE: usize = (TILE + 1) * 64; // 2112 i16s = 4224 B (0x1080)
@@ -963,6 +1001,59 @@ impl QuantTile {
                 for g in 0..ng {
                     let sp = rp.add(g * 64);
                     let dp = vp.add(g * QT_GRP_STRIDE);
+                    macro_rules! quant8 {
+                        ($j:expr) => {{
+                            let a = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(v128_load(sp.add($j).cast()), inv)));
+                            let b = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(v128_load(sp.add($j + 4).cast()), inv)));
+                            v128_store(dp.add($j).cast(), i16x8_narrow_i32x4(a, b));
+                        }};
+                    }
+                    quant8!(0);
+                    quant8!(8);
+                    quant8!(16);
+                    quant8!(24);
+                    quant8!(32);
+                    quant8!(40);
+                    quant8!(48);
+                    quant8!(56);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "c3-mini")]
+    #[inline(never)]
+    fn prepare_hm(&mut self, n_out: usize, q_hm: &[f32], qi_base: usize, ch: usize) {
+        debug_assert!(ch <= TILE && qi_base + ch <= n_out && q_hm.len() >= HEADS * n_out * HEAD_DIM);
+        let head_stride = n_out * HEAD_DIM;
+        for t in 0..ch {
+            let mut m0 = f32x4_splat(0.0);
+            let mut m1 = f32x4_splat(0.0);
+            let mut m2 = f32x4_splat(0.0);
+            let mut m3 = f32x4_splat(0.0);
+            unsafe {
+                let tok_base = q_hm.as_ptr().add((qi_base + t) * HEAD_DIM);
+                for h in 0..HEADS {
+                    let rp = tok_base.add(h * head_stride);
+                    for j in (0..HEAD_DIM).step_by(16) {
+                        m0 = f32x4_max(m0, f32x4_abs(v128_load(rp.add(j).cast())));
+                        m1 = f32x4_max(m1, f32x4_abs(v128_load(rp.add(j + 4).cast())));
+                        m2 = f32x4_max(m2, f32x4_abs(v128_load(rp.add(j + 8).cast())));
+                        m3 = f32x4_max(m3, f32x4_abs(v128_load(rp.add(j + 12).cast())));
+                    }
+                }
+                let mv = f32x4_max(f32x4_max(m0, m1), f32x4_max(m2, m3));
+                let max_abs = f32x4_extract_lane::<0>(mv)
+                    .max(f32x4_extract_lane::<1>(mv))
+                    .max(f32x4_extract_lane::<2>(mv))
+                    .max(f32x4_extract_lane::<3>(mv));
+                let scale = max_abs / 32767.0;
+                *self.scales.as_mut_ptr().add(t) = scale;
+                let inv = f32x4_splat(if scale > 0.0 { scale.recip() } else { 0.0 });
+                let vp = self.vals.as_mut_ptr().add(t * 64);
+                for h in 0..HEADS {
+                    let sp = tok_base.add(h * head_stride);
+                    let dp = vp.add(h * QT_GRP_STRIDE);
                     macro_rules! quant8 {
                         ($j:expr) => {{
                             let a = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(v128_load(sp.add($j).cast()), inv)));
@@ -1236,140 +1327,146 @@ fn pack_fp16_to_fp32_4out(w: &[u8], w_off: usize, out_dim: usize, in_dim: usize,
 
 #[cfg(feature = "c3-mini")]
 #[inline(never)]
-fn f32_mat_bias_4out(
+fn f32_mat_bias_4out<const IN: usize>(
     w_4out: &[f32],
     b_ptr: *const u8,
-    in_dim: usize,
     out_dim: usize,
     x: &[f32],
     n: usize,
     y: &mut [f32],
     add: bool,
 ) {
-    let w_base = w_4out.as_ptr();
-    let mut token = 0;
-    while token < n {
-        let rem = n - token;
-        let xp = x[token * in_dim..].as_ptr();
-        let yp = y[token * out_dim..].as_mut_ptr();
-        if rem >= 8 {
-            f32_4out_tile::<8>(w_base, b_ptr, xp, in_dim, out_dim, yp, add);
-            token += 8;
-        } else if rem >= 4 {
-            f32_4out_tile::<4>(w_base, b_ptr, xp, in_dim, out_dim, yp, add);
-            token += 4;
-        } else {
-            f32_4out_tail(w_base, b_ptr, xp, in_dim, out_dim, rem, yp, add);
-            break;
+    const { assert!(IN % 4 == 0); }
+    debug_assert!(out_dim % 4 == 0 && x.len() >= n * IN && y.len() >= n * out_dim);
+    let ng4 = out_dim >> 2;
+    if ng4 == 0 || n == 0 {
+        return;
+    }
+    let blk_rg = if n <= 8 {
+        ng4
+    } else {
+        const {
+            let b = 262_144 / (IN * 16);
+            if b > 1 { b } else { 1 }
         }
+    };
+    let w_base = w_4out.as_ptr();
+    let x_base = x.as_ptr();
+    let y_base = y.as_mut_ptr();
+    let mut rg_start = 0;
+    while rg_start < ng4 {
+        let rg_end = (rg_start + blk_rg).min(ng4);
+        let mut token = 0;
+        while token < n {
+            let rem = n - token;
+            let xp = unsafe { x_base.add(token * IN) };
+            let yp = unsafe { y_base.add(token * out_dim) };
+            if rem >= 8 {
+                f32_4out_tile_range::<IN, 8>(w_base, b_ptr, xp, out_dim, yp, rg_start, rg_end, add);
+                token += 8;
+            } else if rem >= 4 {
+                f32_4out_tile_range::<IN, 4>(w_base, b_ptr, xp, out_dim, yp, rg_start, rg_end, add);
+                token += 4;
+            } else if rem == 3 {
+                f32_4out_tile_range::<IN, 3>(w_base, b_ptr, xp, out_dim, yp, rg_start, rg_end, add);
+                break;
+            } else if rem == 2 {
+                f32_4out_tile_range::<IN, 2>(w_base, b_ptr, xp, out_dim, yp, rg_start, rg_end, add);
+                break;
+            } else {
+                f32_4out_tile_range::<IN, 1>(w_base, b_ptr, xp, out_dim, yp, rg_start, rg_end, add);
+                break;
+            }
+        }
+        rg_start = rg_end;
     }
 }
 
 #[cfg(feature = "c3-mini")]
 #[inline(never)]
-fn f32_4out_tail(
+fn f32_4out_tile_range<const IN: usize, const TOKENS: usize>(
     w_base: *const f32,
     b_ptr: *const u8,
     xp: *const f32,
-    in_dim: usize,
     out_dim: usize,
-    rem: usize,
     yp: *mut f32,
+    rg_start: usize,
+    rg_end: usize,
     add: bool,
 ) {
-    let ng4 = out_dim >> 2;
-    let stride4 = in_dim * 4;
-    for rg in 0..ng4 {
+    const { assert!(TOKENS >= 1 && TOKENS <= 8 && IN % 4 == 0); }
+    let stride4 = IN * 4;
+    for rg in rg_start..rg_end {
         let r = rg * 4;
         unsafe {
             let wp = w_base.add(rg * stride4);
-            let mut acc = [f32x4_splat(0.0); 3];
+            let mut acc0 = f32x4_splat(0.0);
+            let mut acc1 = f32x4_splat(0.0);
+            let mut acc2 = f32x4_splat(0.0);
+            let mut acc3 = f32x4_splat(0.0);
+            let mut acc4 = f32x4_splat(0.0);
+            let mut acc5 = f32x4_splat(0.0);
+            let mut acc6 = f32x4_splat(0.0);
+            let mut acc7 = f32x4_splat(0.0);
             let mut j = 0;
-            while j + 4 <= in_dim {
+            while j < IN {
                 let w0 = v128_load(wp.add(j * 4).cast());
                 let w1 = v128_load(wp.add((j + 1) * 4).cast());
                 let w2 = v128_load(wp.add((j + 2) * 4).cast());
                 let w3 = v128_load(wp.add((j + 3) * 4).cast());
-                for k in 0..rem {
-                    let xk = xp.add(k * in_dim + j);
-                    let mut a = f32x4_add(acc[k], f32x4_mul(w0, f32x4_splat(*xk)));
-                    a = f32x4_add(a, f32x4_mul(w1, f32x4_splat(*xk.add(1))));
-                    a = f32x4_add(a, f32x4_mul(w2, f32x4_splat(*xk.add(2))));
-                    acc[k] = f32x4_add(a, f32x4_mul(w3, f32x4_splat(*xk.add(3))));
+                macro_rules! tok_acc {
+                    ($k:expr, $acc:ident) => {
+                        if TOKENS > $k {
+                            let xv = v128_load(xp.add($k * IN + j).cast());
+                            let mut a = f32x4_add($acc, f32x4_mul(w0, i32x4_shuffle::<0, 0, 0, 0>(xv, xv)));
+                            a = f32x4_add(a, f32x4_mul(w1, i32x4_shuffle::<1, 1, 1, 1>(xv, xv)));
+                            a = f32x4_add(a, f32x4_mul(w2, i32x4_shuffle::<2, 2, 2, 2>(xv, xv)));
+                            $acc = f32x4_add(a, f32x4_mul(w3, i32x4_shuffle::<3, 3, 3, 3>(xv, xv)));
+                        }
+                    };
                 }
+                tok_acc!(0, acc0);
+                tok_acc!(1, acc1);
+                tok_acc!(2, acc2);
+                tok_acc!(3, acc3);
+                tok_acc!(4, acc4);
+                tok_acc!(5, acc5);
+                tok_acc!(6, acc6);
+                tok_acc!(7, acc7);
                 j += 4;
             }
-            while j < in_dim {
-                let w0 = v128_load(wp.add(j * 4).cast());
-                for k in 0..rem {
-                    acc[k] = f32x4_add(acc[k], f32x4_mul(w0, f32x4_splat(*xp.add(k * in_dim + j))));
-                }
-                j += 1;
-            }
             let bias = v128_load(b_ptr.add(r * 4).cast());
+            macro_rules! store_tok {
+                ($k:expr, $acc:ident, $is_add:expr) => {
+                    if TOKENS > $k {
+                        let sum = f32x4_add($acc, bias);
+                        let dst = yp.add($k * out_dim + r);
+                        if $is_add {
+                            v128_store(dst.cast(), f32x4_add(v128_load(dst.cast()), sum));
+                        } else {
+                            v128_store(dst.cast(), sum);
+                        }
+                    }
+                };
+            }
             if add {
-                for k in 0..rem {
-                    let dst = yp.add(k * out_dim + r);
-                    v128_store(dst.cast(), f32x4_add(v128_load(dst.cast()), f32x4_add(acc[k], bias)));
-                }
+                store_tok!(0, acc0, true);
+                store_tok!(1, acc1, true);
+                store_tok!(2, acc2, true);
+                store_tok!(3, acc3, true);
+                store_tok!(4, acc4, true);
+                store_tok!(5, acc5, true);
+                store_tok!(6, acc6, true);
+                store_tok!(7, acc7, true);
             } else {
-                for k in 0..rem {
-                    v128_store(yp.add(k * out_dim + r).cast(), f32x4_add(acc[k], bias));
-                }
-            }
-        }
-    }
-}
-
-#[cfg(feature = "c3-mini")]
-fn f32_4out_tile<const TOKENS: usize>(
-    w_base: *const f32,
-    b_ptr: *const u8,
-    xp: *const f32,
-    in_dim: usize,
-    out_dim: usize,
-    yp: *mut f32,
-    add: bool,
-) {
-    let ng4 = out_dim >> 2;
-    let stride4 = in_dim * 4;
-    for rg in 0..ng4 {
-        let r = rg * 4;
-        unsafe {
-            let wp = w_base.add(rg * stride4);
-            let mut acc = [f32x4_splat(0.0); TOKENS];
-            let mut j = 0;
-            while j + 4 <= in_dim {
-                let w0 = v128_load(wp.add(j * 4).cast());
-                let w1 = v128_load(wp.add((j + 1) * 4).cast());
-                let w2 = v128_load(wp.add((j + 2) * 4).cast());
-                let w3 = v128_load(wp.add((j + 3) * 4).cast());
-                for k in 0..TOKENS {
-                    let xk = xp.add(k * in_dim + j);
-                    let mut a = f32x4_add(acc[k], f32x4_mul(w0, f32x4_splat(*xk)));
-                    a = f32x4_add(a, f32x4_mul(w1, f32x4_splat(*xk.add(1))));
-                    a = f32x4_add(a, f32x4_mul(w2, f32x4_splat(*xk.add(2))));
-                    acc[k] = f32x4_add(a, f32x4_mul(w3, f32x4_splat(*xk.add(3))));
-                }
-                j += 4;
-            }
-            while j < in_dim {
-                let w0 = v128_load(wp.add(j * 4).cast());
-                for k in 0..TOKENS {
-                    acc[k] = f32x4_add(acc[k], f32x4_mul(w0, f32x4_splat(*xp.add(k * in_dim + j))));
-                }
-                j += 1;
-            }
-            let bias = v128_load(b_ptr.add(r * 4).cast());
-            if add {
-                for k in 0..TOKENS {
-                    let dst = yp.add(k * out_dim + r);
-                    v128_store(dst.cast(), f32x4_add(v128_load(dst.cast()), f32x4_add(acc[k], bias)));
-                }
-            } else {
-                for k in 0..TOKENS {
-                    v128_store(yp.add(k * out_dim + r).cast(), f32x4_add(acc[k], bias));
-                }
+                store_tok!(0, acc0, false);
+                store_tok!(1, acc1, false);
+                store_tok!(2, acc2, false);
+                store_tok!(3, acc3, false);
+                store_tok!(4, acc4, false);
+                store_tok!(5, acc5, false);
+                store_tok!(6, acc6, false);
+                store_tok!(7, acc7, false);
             }
         }
     }
@@ -1377,36 +1474,34 @@ fn f32_4out_tile<const TOKENS: usize>(
 
 #[cfg(feature = "c3-mini")]
 #[inline(always)]
-fn io_mat_bias(
+fn io_mat_bias<const IN: usize>(
     w: &[u8],
     _w_off: usize,
     b_off: usize,
     fp32_w: &[f32],
-    in_dim: usize,
     out_dim: usize,
     x: &[f32],
     n: usize,
     y: &mut [f32],
     add: bool,
 ) {
-    f32_mat_bias_4out(fp32_w, w[b_off..b_off + out_dim * 4].as_ptr(), in_dim, out_dim, x, n, y, add);
+    f32_mat_bias_4out::<IN>(fp32_w, w[b_off..b_off + out_dim * 4].as_ptr(), out_dim, x, n, y, add);
 }
 
 #[cfg(not(feature = "c3-mini"))]
 #[inline(always)]
-fn io_mat_bias(
+fn io_mat_bias<const IN: usize>(
     w: &[u8],
     w_off: usize,
     b_off: usize,
     _fp32_w: &[f32],
-    in_dim: usize,
     out_dim: usize,
     x: &[f32],
     n: usize,
     y: &mut [f32],
     add: bool,
 ) {
-    fp16_mat_bias(w, w_off, b_off, in_dim, out_dim, x, n, y, add);
+    fp16_mat_bias(w, w_off, b_off, IN, out_dim, x, n, y, add);
 }
 #[inline(always)]
 unsafe fn store_q_quads<const QUADS: usize>(
@@ -2301,18 +2396,7 @@ unsafe fn dot4_head64(
             a2 = f32x4_add(a2, f32x4_mul(v128_load(q2.add(j).cast()), kv));
             a3 = f32x4_add(a3, f32x4_mul(v128_load(q3.add(j).cast()), kv));
         }
-        let t01 = f32x4_add(
-            i32x4_shuffle::<0, 2, 4, 6>(a0, a1),
-            i32x4_shuffle::<1, 3, 5, 7>(a0, a1),
-        );
-        let t23 = f32x4_add(
-            i32x4_shuffle::<0, 2, 4, 6>(a2, a3),
-            i32x4_shuffle::<1, 3, 5, 7>(a2, a3),
-        );
-        let res = f32x4_add(
-            i32x4_shuffle::<0, 2, 4, 6>(t01, t23),
-            i32x4_shuffle::<1, 3, 5, 7>(t01, t23),
-        );
+        let res = hsum4_f32x4(a0, a1, a2, a3);
         (
             f32x4_extract_lane::<0>(res),
             f32x4_extract_lane::<1>(res),
@@ -2322,76 +2406,363 @@ unsafe fn dot4_head64(
     }
 }
 
-/// Zero-spill softmax + V accumulation for one query against n_active compact keys.
-/// Splits 64-float head into two 32-float halves (8 XMM accumulators each -> zero register spills).
+/// 4-query dot product against 2 consecutive 64-float key vectors (4Q x 2K, 12 XMMs, 0 spills).
+#[cfg(feature = "c3-mini")]
+#[inline(always)]
+unsafe fn dot4x2_head64(
+    q0: *const f32,
+    q1: *const f32,
+    q2: *const f32,
+    q3: *const f32,
+    k0: *const f32,
+    k1: *const f32,
+) -> (v128, v128) {
+    unsafe {
+        let mut a00 = f32x4_splat(0.0);
+        let mut a01 = f32x4_splat(0.0);
+        let mut a02 = f32x4_splat(0.0);
+        let mut a03 = f32x4_splat(0.0);
+        let mut a10 = f32x4_splat(0.0);
+        let mut a11 = f32x4_splat(0.0);
+        let mut a12 = f32x4_splat(0.0);
+        let mut a13 = f32x4_splat(0.0);
+        macro_rules! step4 {
+            ($j:expr) => {{
+                let kv0 = v128_load(k0.add($j).cast());
+                let kv1 = v128_load(k1.add($j).cast());
+                let qv0 = v128_load(q0.add($j).cast());
+                a00 = f32x4_add(a00, f32x4_mul(qv0, kv0));
+                a10 = f32x4_add(a10, f32x4_mul(qv0, kv1));
+                let qv1 = v128_load(q1.add($j).cast());
+                a01 = f32x4_add(a01, f32x4_mul(qv1, kv0));
+                a11 = f32x4_add(a11, f32x4_mul(qv1, kv1));
+                let qv2 = v128_load(q2.add($j).cast());
+                a02 = f32x4_add(a02, f32x4_mul(qv2, kv0));
+                a12 = f32x4_add(a12, f32x4_mul(qv2, kv1));
+                let qv3 = v128_load(q3.add($j).cast());
+                a03 = f32x4_add(a03, f32x4_mul(qv3, kv0));
+                a13 = f32x4_add(a13, f32x4_mul(qv3, kv1));
+            }};
+        }
+        for j in (0..HEAD_DIM).step_by(16) {
+            step4!(j);
+            step4!(j + 4);
+            step4!(j + 8);
+            step4!(j + 12);
+        }
+        (hsum4_f32x4(a00, a01, a02, a03), hsum4_f32x4(a10, a11, a12, a13))
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+#[inline(always)]
+unsafe fn dot4_head64_v(
+    q0: *const f32,
+    q1: *const f32,
+    q2: *const f32,
+    q3: *const f32,
+    kp: *const f32,
+) -> v128 {
+    unsafe {
+        let mut a0 = f32x4_splat(0.0);
+        let mut a1 = f32x4_splat(0.0);
+        let mut a2 = f32x4_splat(0.0);
+        let mut a3 = f32x4_splat(0.0);
+        for j in (0..HEAD_DIM).step_by(8) {
+            let kv0 = v128_load(kp.add(j).cast());
+            a0 = f32x4_add(a0, f32x4_mul(v128_load(q0.add(j).cast()), kv0));
+            a1 = f32x4_add(a1, f32x4_mul(v128_load(q1.add(j).cast()), kv0));
+            a2 = f32x4_add(a2, f32x4_mul(v128_load(q2.add(j).cast()), kv0));
+            a3 = f32x4_add(a3, f32x4_mul(v128_load(q3.add(j).cast()), kv0));
+            let kv1 = v128_load(kp.add(j + 4).cast());
+            a0 = f32x4_add(a0, f32x4_mul(v128_load(q0.add(j + 4).cast()), kv1));
+            a1 = f32x4_add(a1, f32x4_mul(v128_load(q1.add(j + 4).cast()), kv1));
+            a2 = f32x4_add(a2, f32x4_mul(v128_load(q2.add(j + 4).cast()), kv1));
+            a3 = f32x4_add(a3, f32x4_mul(v128_load(q3.add(j + 4).cast()), kv1));
+        }
+        hsum4_f32x4(a0, a1, a2, a3)
+    }
+}
+
+/// Zero-spill softmax + V accumulation with SIMD non-zero compaction, 2-key unroll, and single post-multiply by inv.
 #[inline(never)]
 fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: *const f32, dst: *mut f32) {
+    assert!(n_active <= MAX_TOKENS && scores.len() >= n_active);
+    let mut nz_e = [const { std::mem::MaybeUninit::<f32>::uninit() }; MAX_TOKENS + 4];
+    let mut nz_vp = [const { std::mem::MaybeUninit::<u32>::uninit() }; MAX_TOKENS + 4];
+    let v_base_u32 = v_base as usize as u32;
     let vmax = f32x4_splat(max_s);
-    let mut sum_v = f32x4_splat(0.0);
+    let zero = f32x4_splat(0.0);
+    let mut sum_v = zero;
+    let mut nnz = 0usize;
     let n4 = n_active & !3;
     unsafe {
-        let sp = scores.as_mut_ptr();
+        let sp = scores.as_ptr();
+        let ep = nz_e.as_mut_ptr().cast::<f32>();
+        let vp = nz_vp.as_mut_ptr().cast::<u32>();
+        let offs = u32x4(0, 256, 512, 768);
         for k in (0..n4).step_by(4) {
             let s = f32x4_sub(v128_load(sp.add(k).cast()), vmax);
             let e = fast_exp_neg_x4(s);
-            v128_store(sp.add(k).cast(), e);
             sum_v = f32x4_add(sum_v, e);
+            let m = i32x4_bitmask(f32x4_gt(e, zero)) as u32;
+            let base_va = v_base_u32.wrapping_add((k as u32) << 8);
+            if m == 15 {
+                let va = i32x4_add(u32x4_splat(base_va), offs);
+                v128_store(ep.add(nnz).cast(), e);
+                v128_store(vp.add(nnz).cast(), va);
+                nnz += 4;
+            } else if m != 0 {
+                if (m & 1) != 0 {
+                    *ep.add(nnz) = f32x4_extract_lane::<0>(e);
+                    *vp.add(nnz) = base_va;
+                    nnz += 1;
+                }
+                if (m & 2) != 0 {
+                    *ep.add(nnz) = f32x4_extract_lane::<1>(e);
+                    *vp.add(nnz) = base_va.wrapping_add(256);
+                    nnz += 1;
+                }
+                if (m & 4) != 0 {
+                    *ep.add(nnz) = f32x4_extract_lane::<2>(e);
+                    *vp.add(nnz) = base_va.wrapping_add(512);
+                    nnz += 1;
+                }
+                if (m & 8) != 0 {
+                    *ep.add(nnz) = f32x4_extract_lane::<3>(e);
+                    *vp.add(nnz) = base_va.wrapping_add(768);
+                    nnz += 1;
+                }
+            }
         }
     }
     let mut sum = (f32x4_extract_lane::<0>(sum_v) + f32x4_extract_lane::<1>(sum_v))
         + (f32x4_extract_lane::<2>(sum_v) + f32x4_extract_lane::<3>(sum_v));
-    for k in n4..n_active {
-        let e = (scores[k] - max_s).exp();
-        scores[k] = e;
-        sum += e;
-    }
-    let inv = if sum > 0.0 { sum.recip() } else { 0.0 };
-
-    let mut lo = [f32x4_splat(0.0); 8];
-    let mut hi = [f32x4_splat(0.0); 8];
     unsafe {
-        let mut k0 = 0;
-        while k0 < n_active {
-            let k1 = (k0 + 64).min(n_active);
-            for k in k0..k1 {
-                let prob = scores[k] * inv;
-                if prob == 0.0 {
-                    continue;
-                }
-                let p_vec = f32x4_splat(prob);
-                let vk = v_base.add(k * HEAD_DIM);
-                lo[0] = f32x4_add(lo[0], f32x4_mul(p_vec, v128_load(vk.cast())));
-                lo[1] = f32x4_add(lo[1], f32x4_mul(p_vec, v128_load(vk.add(4).cast())));
-                lo[2] = f32x4_add(lo[2], f32x4_mul(p_vec, v128_load(vk.add(8).cast())));
-                lo[3] = f32x4_add(lo[3], f32x4_mul(p_vec, v128_load(vk.add(12).cast())));
-                lo[4] = f32x4_add(lo[4], f32x4_mul(p_vec, v128_load(vk.add(16).cast())));
-                lo[5] = f32x4_add(lo[5], f32x4_mul(p_vec, v128_load(vk.add(20).cast())));
-                lo[6] = f32x4_add(lo[6], f32x4_mul(p_vec, v128_load(vk.add(24).cast())));
-                lo[7] = f32x4_add(lo[7], f32x4_mul(p_vec, v128_load(vk.add(28).cast())));
+        let sp = scores.as_ptr();
+        let ep = nz_e.as_mut_ptr().cast::<f32>();
+        let vp = nz_vp.as_mut_ptr().cast::<u32>();
+        for k in n4..n_active {
+            let e = (*sp.add(k) - max_s).exp();
+            sum += e;
+            if e > 0.0 {
+                *ep.add(nnz) = e;
+                *vp.add(nnz) = v_base_u32.wrapping_add((k as u32) << 8);
+                nnz += 1;
             }
-            for k in k0..k1 {
-                let prob = scores[k] * inv;
-                if prob == 0.0 {
-                    continue;
-                }
-                let p_vec = f32x4_splat(prob);
-                let vk = v_base.add(k * HEAD_DIM + 32);
-                hi[0] = f32x4_add(hi[0], f32x4_mul(p_vec, v128_load(vk.cast())));
-                hi[1] = f32x4_add(hi[1], f32x4_mul(p_vec, v128_load(vk.add(4).cast())));
-                hi[2] = f32x4_add(hi[2], f32x4_mul(p_vec, v128_load(vk.add(8).cast())));
-                hi[3] = f32x4_add(hi[3], f32x4_mul(p_vec, v128_load(vk.add(12).cast())));
-                hi[4] = f32x4_add(hi[4], f32x4_mul(p_vec, v128_load(vk.add(16).cast())));
-                hi[5] = f32x4_add(hi[5], f32x4_mul(p_vec, v128_load(vk.add(20).cast())));
-                hi[6] = f32x4_add(hi[6], f32x4_mul(p_vec, v128_load(vk.add(24).cast())));
-                hi[7] = f32x4_add(hi[7], f32x4_mul(p_vec, v128_load(vk.add(28).cast())));
+        }
+    }
+    if nnz == 0 || sum <= 0.0 {
+        unsafe {
+            for i in (0..HEAD_DIM).step_by(4) {
+                v128_store(dst.add(i).cast(), zero);
+            }
+        }
+        return;
+    }
+    let inv = sum.recip();
+
+    let mut lo0 = zero;
+    let mut lo1 = zero;
+    let mut lo2 = zero;
+    let mut lo3 = zero;
+    let mut lo4 = zero;
+    let mut lo5 = zero;
+    let mut lo6 = zero;
+    let mut lo7 = zero;
+    let mut hi0 = zero;
+    let mut hi1 = zero;
+    let mut hi2 = zero;
+    let mut hi3 = zero;
+    let mut hi4 = zero;
+    let mut hi5 = zero;
+    let mut hi6 = zero;
+    let mut hi7 = zero;
+    unsafe {
+        let ep = nz_e.as_ptr().cast::<f32>();
+        let vp = nz_vp.as_ptr().cast::<u32>();
+        let mut k0 = 0;
+        while k0 < nnz {
+            let k1 = (k0 + 64).min(nnz);
+            let mut i = k0;
+            while i + 2 <= k1 {
+                let p0 = f32x4_splat(*ep.add(i));
+                let p1 = f32x4_splat(*ep.add(i + 1));
+                let vk0 = (*vp.add(i) as usize) as *const f32;
+                let vk1 = (*vp.add(i + 1) as usize) as *const f32;
+                lo7 = f32x4_add(lo7, f32x4_mul(p0, v128_load(vk0.add(28).cast())));
+                lo7 = f32x4_add(lo7, f32x4_mul(p1, v128_load(vk1.add(28).cast())));
+                lo6 = f32x4_add(lo6, f32x4_mul(p0, v128_load(vk0.add(24).cast())));
+                lo6 = f32x4_add(lo6, f32x4_mul(p1, v128_load(vk1.add(24).cast())));
+                lo5 = f32x4_add(lo5, f32x4_mul(p0, v128_load(vk0.add(20).cast())));
+                lo5 = f32x4_add(lo5, f32x4_mul(p1, v128_load(vk1.add(20).cast())));
+                lo4 = f32x4_add(lo4, f32x4_mul(p0, v128_load(vk0.add(16).cast())));
+                lo4 = f32x4_add(lo4, f32x4_mul(p1, v128_load(vk1.add(16).cast())));
+                lo3 = f32x4_add(lo3, f32x4_mul(p0, v128_load(vk0.add(12).cast())));
+                lo3 = f32x4_add(lo3, f32x4_mul(p1, v128_load(vk1.add(12).cast())));
+                lo2 = f32x4_add(lo2, f32x4_mul(p0, v128_load(vk0.add(8).cast())));
+                lo2 = f32x4_add(lo2, f32x4_mul(p1, v128_load(vk1.add(8).cast())));
+                lo1 = f32x4_add(lo1, f32x4_mul(p0, v128_load(vk0.add(4).cast())));
+                lo1 = f32x4_add(lo1, f32x4_mul(p1, v128_load(vk1.add(4).cast())));
+                lo0 = f32x4_add(lo0, f32x4_mul(p0, v128_load(vk0.cast())));
+                lo0 = f32x4_add(lo0, f32x4_mul(p1, v128_load(vk1.cast())));
+                i += 2;
+            }
+            if i < k1 {
+                let p0 = f32x4_splat(*ep.add(i));
+                let vk0 = (*vp.add(i) as usize) as *const f32;
+                lo7 = f32x4_add(lo7, f32x4_mul(p0, v128_load(vk0.add(28).cast())));
+                lo6 = f32x4_add(lo6, f32x4_mul(p0, v128_load(vk0.add(24).cast())));
+                lo5 = f32x4_add(lo5, f32x4_mul(p0, v128_load(vk0.add(20).cast())));
+                lo4 = f32x4_add(lo4, f32x4_mul(p0, v128_load(vk0.add(16).cast())));
+                lo3 = f32x4_add(lo3, f32x4_mul(p0, v128_load(vk0.add(12).cast())));
+                lo2 = f32x4_add(lo2, f32x4_mul(p0, v128_load(vk0.add(8).cast())));
+                lo1 = f32x4_add(lo1, f32x4_mul(p0, v128_load(vk0.add(4).cast())));
+                lo0 = f32x4_add(lo0, f32x4_mul(p0, v128_load(vk0.cast())));
+            }
+            let mut i = k0;
+            while i + 2 <= k1 {
+                let p0 = f32x4_splat(*ep.add(i));
+                let p1 = f32x4_splat(*ep.add(i + 1));
+                let vk0 = ((*vp.add(i) as usize) as *const f32).add(32);
+                let vk1 = ((*vp.add(i + 1) as usize) as *const f32).add(32);
+                hi7 = f32x4_add(hi7, f32x4_mul(p0, v128_load(vk0.add(28).cast())));
+                hi7 = f32x4_add(hi7, f32x4_mul(p1, v128_load(vk1.add(28).cast())));
+                hi6 = f32x4_add(hi6, f32x4_mul(p0, v128_load(vk0.add(24).cast())));
+                hi6 = f32x4_add(hi6, f32x4_mul(p1, v128_load(vk1.add(24).cast())));
+                hi5 = f32x4_add(hi5, f32x4_mul(p0, v128_load(vk0.add(20).cast())));
+                hi5 = f32x4_add(hi5, f32x4_mul(p1, v128_load(vk1.add(20).cast())));
+                hi4 = f32x4_add(hi4, f32x4_mul(p0, v128_load(vk0.add(16).cast())));
+                hi4 = f32x4_add(hi4, f32x4_mul(p1, v128_load(vk1.add(16).cast())));
+                hi3 = f32x4_add(hi3, f32x4_mul(p0, v128_load(vk0.add(12).cast())));
+                hi3 = f32x4_add(hi3, f32x4_mul(p1, v128_load(vk1.add(12).cast())));
+                hi2 = f32x4_add(hi2, f32x4_mul(p0, v128_load(vk0.add(8).cast())));
+                hi2 = f32x4_add(hi2, f32x4_mul(p1, v128_load(vk1.add(8).cast())));
+                hi1 = f32x4_add(hi1, f32x4_mul(p0, v128_load(vk0.add(4).cast())));
+                hi1 = f32x4_add(hi1, f32x4_mul(p1, v128_load(vk1.add(4).cast())));
+                hi0 = f32x4_add(hi0, f32x4_mul(p0, v128_load(vk0.cast())));
+                hi0 = f32x4_add(hi0, f32x4_mul(p1, v128_load(vk1.cast())));
+                i += 2;
+            }
+            if i < k1 {
+                let p0 = f32x4_splat(*ep.add(i));
+                let vk0 = ((*vp.add(i) as usize) as *const f32).add(32);
+                hi7 = f32x4_add(hi7, f32x4_mul(p0, v128_load(vk0.add(28).cast())));
+                hi6 = f32x4_add(hi6, f32x4_mul(p0, v128_load(vk0.add(24).cast())));
+                hi5 = f32x4_add(hi5, f32x4_mul(p0, v128_load(vk0.add(20).cast())));
+                hi4 = f32x4_add(hi4, f32x4_mul(p0, v128_load(vk0.add(16).cast())));
+                hi3 = f32x4_add(hi3, f32x4_mul(p0, v128_load(vk0.add(12).cast())));
+                hi2 = f32x4_add(hi2, f32x4_mul(p0, v128_load(vk0.add(8).cast())));
+                hi1 = f32x4_add(hi1, f32x4_mul(p0, v128_load(vk0.add(4).cast())));
+                hi0 = f32x4_add(hi0, f32x4_mul(p0, v128_load(vk0.cast())));
             }
             k0 = k1;
         }
-        for i in 0..8 {
-            v128_store(dst.add(i * 4).cast(), lo[i]);
+        let inv_v = f32x4_splat(inv);
+        v128_store(dst.add(0).cast(), f32x4_mul(lo0, inv_v));
+        v128_store(dst.add(4).cast(), f32x4_mul(lo1, inv_v));
+        v128_store(dst.add(8).cast(), f32x4_mul(lo2, inv_v));
+        v128_store(dst.add(12).cast(), f32x4_mul(lo3, inv_v));
+        v128_store(dst.add(16).cast(), f32x4_mul(lo4, inv_v));
+        v128_store(dst.add(20).cast(), f32x4_mul(lo5, inv_v));
+        v128_store(dst.add(24).cast(), f32x4_mul(lo6, inv_v));
+        v128_store(dst.add(28).cast(), f32x4_mul(lo7, inv_v));
+        v128_store(dst.add(32).cast(), f32x4_mul(hi0, inv_v));
+        v128_store(dst.add(36).cast(), f32x4_mul(hi1, inv_v));
+        v128_store(dst.add(40).cast(), f32x4_mul(hi2, inv_v));
+        v128_store(dst.add(44).cast(), f32x4_mul(hi3, inv_v));
+        v128_store(dst.add(48).cast(), f32x4_mul(hi4, inv_v));
+        v128_store(dst.add(52).cast(), f32x4_mul(hi5, inv_v));
+        v128_store(dst.add(56).cast(), f32x4_mul(hi6, inv_v));
+        v128_store(dst.add(60).cast(), f32x4_mul(hi7, inv_v));
+    }
+}
+
+/// Multi-head in-place SDPA over `nq` head-major queries (`q_inout` [HEADS, nq, HEAD_DIM]) attending to
+/// `n_active` compacted head-major keys/values (`k_heads, v_heads` [HEADS, n_active, HEAD_DIM]), scale = 1.0.
+#[cfg(feature = "c3-mini")]
+#[inline(never)]
+fn sdpa_heads_all_hm_inplace(
+    q_inout: &mut [f32],
+    k_heads: &[f32],
+    v_heads: &[f32],
+    nq: usize,
+    n_active: usize,
+    scores: &mut [f32],
+) {
+    assert!(n_active <= MAX_TOKENS && scores.len() >= 4 * MAX_TOKENS);
+    if n_active == 0 {
+        q_inout[..HEADS * nq * HEAD_DIM].fill(0.0);
+        return;
+    }
+    let kv_head_stride = n_active * HEAD_DIM;
+    let q_head_stride = nq * HEAD_DIM;
+    let sp = scores.as_mut_ptr();
+    for h in 0..HEADS {
+        let k_base = k_heads[h * kv_head_stride..].as_ptr();
+        let v_base = v_heads[h * kv_head_stride..].as_ptr();
+        let q_head_ptr = q_inout[h * q_head_stride..].as_mut_ptr();
+        let mut qi = 0;
+        while qi + 4 <= nq {
+            unsafe {
+                let q0 = q_head_ptr.add(qi * HEAD_DIM);
+                let q1 = q0.add(HEAD_DIM);
+                let q2 = q0.add(2 * HEAD_DIM);
+                let q3 = q0.add(3 * HEAD_DIM);
+                let mut m_vec = f32x4_splat(f32::NEG_INFINITY);
+                let mut k = 0;
+                while k + 2 <= n_active {
+                    let (r0, r1) = dot4x2_head64(
+                        q0,
+                        q1,
+                        q2,
+                        q3,
+                        k_base.add(k * HEAD_DIM),
+                        k_base.add((k + 1) * HEAD_DIM),
+                    );
+                    *sp.add(k) = f32x4_extract_lane::<0>(r0);
+                    *sp.add(MAX_TOKENS + k) = f32x4_extract_lane::<1>(r0);
+                    *sp.add(2 * MAX_TOKENS + k) = f32x4_extract_lane::<2>(r0);
+                    *sp.add(3 * MAX_TOKENS + k) = f32x4_extract_lane::<3>(r0);
+                    *sp.add(k + 1) = f32x4_extract_lane::<0>(r1);
+                    *sp.add(MAX_TOKENS + k + 1) = f32x4_extract_lane::<1>(r1);
+                    *sp.add(2 * MAX_TOKENS + k + 1) = f32x4_extract_lane::<2>(r1);
+                    *sp.add(3 * MAX_TOKENS + k + 1) = f32x4_extract_lane::<3>(r1);
+                    m_vec = f32x4_pmax(m_vec, r0);
+                    m_vec = f32x4_pmax(m_vec, r1);
+                    k += 2;
+                }
+                if k < n_active {
+                    let r0 = dot4_head64_v(q0, q1, q2, q3, k_base.add(k * HEAD_DIM));
+                    *sp.add(k) = f32x4_extract_lane::<0>(r0);
+                    *sp.add(MAX_TOKENS + k) = f32x4_extract_lane::<1>(r0);
+                    *sp.add(2 * MAX_TOKENS + k) = f32x4_extract_lane::<2>(r0);
+                    *sp.add(3 * MAX_TOKENS + k) = f32x4_extract_lane::<3>(r0);
+                    m_vec = f32x4_pmax(m_vec, r0);
+                }
+                let m0 = f32x4_extract_lane::<0>(m_vec);
+                let m1 = f32x4_extract_lane::<1>(m_vec);
+                let m2 = f32x4_extract_lane::<2>(m_vec);
+                let m3 = f32x4_extract_lane::<3>(m_vec);
+                softmax_and_accum_v(&mut scores[0..MAX_TOKENS], m0, n_active, v_base, q_head_ptr.add(qi * HEAD_DIM));
+                softmax_and_accum_v(&mut scores[MAX_TOKENS..2 * MAX_TOKENS], m1, n_active, v_base, q_head_ptr.add((qi + 1) * HEAD_DIM));
+                softmax_and_accum_v(&mut scores[2 * MAX_TOKENS..3 * MAX_TOKENS], m2, n_active, v_base, q_head_ptr.add((qi + 2) * HEAD_DIM));
+                softmax_and_accum_v(&mut scores[3 * MAX_TOKENS..4 * MAX_TOKENS], m3, n_active, v_base, q_head_ptr.add((qi + 3) * HEAD_DIM));
+            }
+            qi += 4;
         }
-        for i in 0..8 {
-            v128_store(dst.add(32 + i * 4).cast(), hi[i]);
+        while qi < nq {
+            unsafe {
+                let qp = q_head_ptr.add(qi * HEAD_DIM);
+                let mut max_s = f32::NEG_INFINITY;
+                for k in 0..n_active {
+                    let sc = dot_simd::<HEAD_DIM>(qp, k_base.add(k * HEAD_DIM));
+                    *sp.add(k) = sc;
+                    if sc > max_s { max_s = sc; }
+                }
+                softmax_and_accum_v(&mut scores[0..MAX_TOKENS], max_s, n_active, v_base, qp);
+            }
+            qi += 1;
         }
     }
 }
@@ -2737,8 +3108,15 @@ fn run_encoder_layers(
             let n_active = row_mask[..cur_tokens].iter().filter(|&&m| m != 0).count();
             let head_stride = n_active * HEAD_DIM;
 
-            if SINGLE_PASS_QKV {
-                // Single-pass QKV: 0..q_start computes K,V only; q_start..cur_tokens reuses s.qt for K,V,Q -> s.q_buf
+            #[cfg(feature = "c3-mini")]
+            {
+                // Single-pass QKV: 0..q_start computes K,V only; q_start..cur_tokens reuses s.qt for K,V,Q -> head-major s.q_buf
+                let mut logn_gains = [0.0f32; HEADS];
+                for h in 0..HEADS {
+                    logn_gains[h] = logn_base * read_f32_le(w, loff + L_TIME_LOGN + h * 4);
+                }
+                let q_head_stride = n_out * HEAD_DIM;
+                let half = HEAD_DIM / 2;
                 let mut active_idx = 0usize;
                 let mut t = 0;
                 while t < cur_tokens {
@@ -2785,28 +3163,50 @@ fn run_encoder_layers(
                         v_idx += 1;
                     }
                     if t >= q_start {
-                        let q_dst = &mut s.q_buf[(t - q_start) * D..(t - q_start + chunk) * D];
-                        q8_mat_prepared::<D>(w, loff + L_TIME_Q, D, &s.qt, chunk, q_dst);
+                        q8_mat_prepared::<D>(w, loff + L_TIME_Q, D, &s.qt, chunk, &mut s.tmp[..chunk * D]);
                         for qi in 0..chunk {
-                            let tok = &mut q_dst[qi * D..(qi + 1) * D];
-                            for h in 0..HEADS {
-                                let gain = read_f32_le(w, loff + L_TIME_LOGN + h * 4);
-                                rms_norm_inplace_head(w, loff + L_TIME_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], logn_base * gain);
+                            let q_tok = t - q_start + qi;
+                            let pos = meta.pos_ids[t + qi];
+                            let idx = pos + 1;
+                            let tok = &mut s.tmp[qi * D..(qi + 1) * D];
+                            if idx >= 0 && (idx as usize) <= MAX_TOKENS {
+                                let off = (idx as usize) * half;
+                                let cos_h = &s.rope_cos[off..off + half];
+                                let sin_h = &s.rope_sin[off..off + half];
+                                for h in 0..HEADS {
+                                    let dst_off = h * q_head_stride + q_tok * HEAD_DIM;
+                                    rms_norm_rope_head_copy(
+                                        w,
+                                        loff + L_TIME_QNORM,
+                                        &tok[h * HEAD_DIM..(h + 1) * HEAD_DIM],
+                                        &mut s.q_buf[dst_off..dst_off + HEAD_DIM],
+                                        cos_h,
+                                        sin_h,
+                                        logn_gains[h],
+                                    );
+                                }
+                            } else {
+                                for h in 0..HEADS {
+                                    let sh = &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+                                    rms_norm_inplace_head(w, loff + L_TIME_QNORM, sh, logn_gains[h]);
+                                    apply_time_rope_head_fallback(sh, pos, &s.speeds);
+                                    let dst_off = h * q_head_stride + q_tok * HEAD_DIM;
+                                    s.q_buf[dst_off..dst_off + HEAD_DIM].copy_from_slice(sh);
+                                }
                             }
-                            apply_time_rope_token(tok, meta.pos_ids[t + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
                         }
                     }
                     active_idx = k_idx;
                     t += chunk;
                 }
 
-                sdpa_heads_hm_inplace(&mut s.q_buf[..n_out * D], &s.k, &s.v, n_out, n_active, &mut s.scores);
+                sdpa_heads_all_hm_inplace(&mut s.q_buf[..n_out * D], &s.k, &s.v, n_out, n_active, &mut s.scores);
 
                 let mut qi_base = 0;
                 while qi_base < n_out {
                     let ch = (n_out - qi_base).min(TILE);
                     let src_tok = q_start + qi_base;
-                    s.qt.prepare(D, &s.q_buf[qi_base * D..(qi_base + ch) * D], ch);
+                    s.qt.prepare_hm(n_out, &s.q_buf[..n_out * D], qi_base, ch);
                     q8_mat_prepared::<D>(w, loff + L_TIME_O, D, &s.qt, ch, &mut s.tmp[..ch * D]);
                     if is_very_last {
                         let src_base = row_off + src_tok * D;
@@ -2822,7 +3222,9 @@ fn run_encoder_layers(
                     }
                     qi_base += ch;
                 }
-            } else {
+            }
+            #[cfg(not(feature = "c3-mini"))]
+            {
                 // Two-pass QKV (c3-small-front / c3-small-back) to stay strictly < 96 MB
                 let mut active_idx = 0usize;
                 let mut t = 0;
@@ -3348,7 +3750,7 @@ fn run_front_stage_inner(
             let (in_hid_w, in_res_w) = (&fp32_4out[FP32_IN_HID..], &fp32_4out[FP32_IN_RES..]);
             #[cfg(not(feature = "c3-mini"))]
             let (in_hid_w, in_res_w) = (fp32_4out, fp32_4out);
-            io_mat_bias(w, OFF_IN_HID_W, OFF_IN_HID_B, in_hid_w, IN_WIDTH, FF, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF], false);
+            io_mat_bias::<IN_WIDTH>(w, OFF_IN_HID_W, OFF_IN_HID_B, in_hid_w, FF, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF], false);
             silu_inplace(&mut s.ff_hid[..ch * FF]);
             if IO_INNER_Q8 {
                 s.qt.prepare(FF, &s.ff_hid[..ch * FF], ch);
@@ -3357,7 +3759,7 @@ fn run_front_stage_inner(
             } else {
                 fp16_mat_bias(w, OFF_IN_OUT_W, OFF_IN_OUT_B, FF, D, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D], false);
             }
-            io_mat_bias(w, OFF_IN_RES_W, OFF_IN_RES_B, in_res_w, IN_WIDTH, D, &patches[..ch * IN_WIDTH], ch, &mut row_st[dst_off..dst_off + ch * D], true);
+            io_mat_bias::<IN_WIDTH>(w, OFF_IN_RES_W, OFF_IN_RES_B, in_res_w, D, &patches[..ch * IN_WIDTH], ch, &mut row_st[dst_off..dst_off + ch * D], true);
             p_base += ch;
         }
 
@@ -3415,7 +3817,7 @@ fn run_front_stage_inner(
             let (in_hid_w, in_res_w) = (&fp32_4out[FP32_IN_HID..], &fp32_4out[FP32_IN_RES..]);
             #[cfg(not(feature = "c3-mini"))]
             let (in_hid_w, in_res_w) = (fp32_4out, fp32_4out);
-            io_mat_bias(w, OFF_IN_HID_W, OFF_IN_HID_B, in_hid_w, IN_WIDTH, FF, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF], false);
+            io_mat_bias::<IN_WIDTH>(w, OFF_IN_HID_W, OFF_IN_HID_B, in_hid_w, FF, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF], false);
             silu_inplace(&mut s.ff_hid[..ch * FF]);
             if IO_INNER_Q8 {
                 s.qt.prepare(FF, &s.ff_hid[..ch * FF], ch);
@@ -3424,7 +3826,7 @@ fn run_front_stage_inner(
             } else {
                 fp16_mat_bias(w, OFF_IN_OUT_W, OFF_IN_OUT_B, FF, D, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D], false);
             }
-            io_mat_bias(w, OFF_IN_RES_W, OFF_IN_RES_B, in_res_w, IN_WIDTH, D, &patches[..ch * IN_WIDTH], ch, &mut row_st[dst_off..dst_off + ch * D], true);
+            io_mat_bias::<IN_WIDTH>(w, OFF_IN_RES_W, OFF_IN_RES_B, in_res_w, D, &patches[..ch * IN_WIDTH], ch, &mut row_st[dst_off..dst_off + ch * D], true);
             f_base += ch;
         }
 
@@ -3576,18 +3978,18 @@ fn run_back_stage(
             &mut s.v[f_norm_off..f_norm_off + f * D],
         );
 
-        // output_patch_embedding (FP16 weights, SiLU) + fused residual -> s.out_raw[..f * out_w]
+        // output_patch_embedding (FP16 weights, SiLU) -> s.out_raw[..f * out_w], then hoisted OUT_RES once over f tokens
+        #[cfg(feature = "c3-mini")]
+        let (out_out_w, out_res_w) = (
+            &fp32_4out[FP32_OUT_OUT + row_off * FF..],
+            &fp32_4out[FP32_OUT_RES + row_off * D..],
+        );
+        #[cfg(not(feature = "c3-mini"))]
+        let (out_out_w, out_res_w) = (fp32_4out, fp32_4out);
         let mut pt = 0;
         while pt < f {
             let ch = (f - pt).min(TILE);
             let fn_slice = &s.v[f_norm_off + pt * D..f_norm_off + (pt + ch) * D];
-            #[cfg(feature = "c3-mini")]
-            let (out_out_w, out_res_w) = (
-                &fp32_4out[FP32_OUT_OUT + row_off * FF..],
-                &fp32_4out[FP32_OUT_RES + row_off * D..],
-            );
-            #[cfg(not(feature = "c3-mini"))]
-            let (out_out_w, out_res_w) = (fp32_4out, fp32_4out);
             if IO_INNER_Q8 {
                 s.qt.prepare(D, fn_slice, ch);
                 q8_mat_prepared::<D>(w, OFF_OUT_HID_W, FF, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
@@ -3596,32 +3998,30 @@ fn run_back_stage(
                 fp16_mat_bias(w, OFF_OUT_HID_W, OFF_OUT_HID_B, D, FF, fn_slice, ch, &mut s.ff_hid[..ch * FF], false);
             }
             silu_inplace(&mut s.ff_hid[..ch * FF]);
-            io_mat_bias(
+            io_mat_bias::<FF>(
                 w,
                 OFF_OUT_OUT_W + row_off * FF * 2,
                 OFF_OUT_OUT_B + row_off * 4,
                 out_out_w,
-                FF,
                 out_w,
                 &s.ff_hid[..ch * FF],
                 ch,
                 &mut s.out_raw[pt * out_w..],
                 false,
             );
-            io_mat_bias(
-                w,
-                OFF_OUT_RES_W + row_off * D * 2,
-                OFF_OUT_RES_B + row_off * 4,
-                out_res_w,
-                D,
-                out_w,
-                fn_slice,
-                ch,
-                &mut s.out_raw[pt * out_w..],
-                true,
-            );
             pt += ch;
         }
+        io_mat_bias::<D>(
+            w,
+            OFF_OUT_RES_W + row_off * D * 2,
+            OFF_OUT_RES_B + row_off * 4,
+            out_res_w,
+            out_w,
+            &s.v[f_norm_off..f_norm_off + f * D],
+            f,
+            &mut s.out_raw[..f * out_w],
+            true,
+        );
 
         // Rearrange (f, q_cnt, P) -> (q_cnt, f*P) in s.k[AGG_KV_CAP..] and apply exact monotone softplus quantile head
         let norm_q = &mut s.k[AGG_KV_CAP..AGG_KV_CAP + q_cnt * h_full];
