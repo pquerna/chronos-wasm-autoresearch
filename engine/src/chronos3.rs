@@ -13,7 +13,7 @@
 
 #![allow(dead_code)]
 
-use std::{arch::wasm32::*, cell::RefCell};
+use std::{arch::wasm32::*, cell::UnsafeCell};
 
 #[cfg(feature = "c3-mini")]
 mod cfg {
@@ -1183,40 +1183,6 @@ fn agg_q_mat_prepared<const IN: usize, const OUT: usize>(
     }
 }
 
-fn q8_tiled<const IN: usize, const OUT: usize>(
-    w: &[u8],
-    mat_off: usize,
-    x: &[f32],
-    n: usize,
-    y: &mut [f32],
-    qt: &mut QuantTile,
-) {
-    let mut t = 0;
-    while t < n {
-        let chunk = (n - t).min(TILE);
-        qt.prepare::<IN>(&x[t * IN..(t + chunk) * IN], chunk);
-        q8_mat_prepared::<IN, OUT>(w, mat_off, qt, chunk, &mut y[t * OUT..(t + chunk) * OUT]);
-        t += chunk;
-    }
-}
-
-fn agg_q_tiled<const IN: usize, const OUT: usize>(
-    w: &[u8],
-    mat_off: usize,
-    x: &[f32],
-    n: usize,
-    y: &mut [f32],
-    qt: &mut QuantTile,
-) {
-    let mut t = 0;
-    while t < n {
-        let chunk = (n - t).min(TILE);
-        qt.prepare::<IN>(&x[t * IN..(t + chunk) * IN], chunk);
-        agg_q_mat_prepared::<IN, OUT>(w, mat_off, qt, chunk, &mut y[t * OUT..(t + chunk) * OUT]);
-        t += chunk;
-    }
-}
-
 // --- Chronos-3 RoPE (even pairs only) & SeriesPhase (odd pairs only) ---
 
 fn make_pair_speeds() -> [f32; HEAD_DIM / 2] {
@@ -1504,7 +1470,7 @@ fn sdpa_heads_hm_inplace(
     v_heads: &[f32],
     nq: usize,
     n_active: usize,
-    scores: &mut [[f32; MAX_TOKENS]; 4],
+    scores: &mut [f32],
 ) {
     if n_active == 0 {
         q_inout[..nq * D].fill(0.0);
@@ -1527,19 +1493,19 @@ fn sdpa_heads_hm_inplace(
             let mut m3 = f32::NEG_INFINITY;
             for k in 0..n_active {
                 let (s0, s1, s2, s3) = unsafe { dot4_head64(q0, q1, q2, q3, k_base.add(k * HEAD_DIM)) };
-                scores[0][k] = s0;
-                scores[1][k] = s1;
-                scores[2][k] = s2;
-                scores[3][k] = s3;
+                scores[k] = s0;
+                scores[MAX_TOKENS + k] = s1;
+                scores[2 * MAX_TOKENS + k] = s2;
+                scores[3 * MAX_TOKENS + k] = s3;
                 if s0 > m0 { m0 = s0; }
                 if s1 > m1 { m1 = s1; }
                 if s2 > m2 { m2 = s2; }
                 if s3 > m3 { m3 = s3; }
             }
-            softmax_and_accum_v(&mut scores[0], m0, n_active, v_base, q_inout[qi * D + h_off..].as_mut_ptr());
-            softmax_and_accum_v(&mut scores[1], m1, n_active, v_base, q_inout[(qi + 1) * D + h_off..].as_mut_ptr());
-            softmax_and_accum_v(&mut scores[2], m2, n_active, v_base, q_inout[(qi + 2) * D + h_off..].as_mut_ptr());
-            softmax_and_accum_v(&mut scores[3], m3, n_active, v_base, q_inout[(qi + 3) * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[0..MAX_TOKENS], m0, n_active, v_base, q_inout[qi * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[MAX_TOKENS..2 * MAX_TOKENS], m1, n_active, v_base, q_inout[(qi + 1) * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[2 * MAX_TOKENS..3 * MAX_TOKENS], m2, n_active, v_base, q_inout[(qi + 2) * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[3 * MAX_TOKENS..4 * MAX_TOKENS], m3, n_active, v_base, q_inout[(qi + 3) * D + h_off..].as_mut_ptr());
             qi += 4;
         }
         while qi < nq {
@@ -1547,10 +1513,10 @@ fn sdpa_heads_hm_inplace(
             let mut max_s = f32::NEG_INFINITY;
             for k in 0..n_active {
                 let sc = dot_simd::<HEAD_DIM>(qp, unsafe { k_base.add(k * HEAD_DIM) });
-                scores[0][k] = sc;
+                scores[k] = sc;
                 if sc > max_s { max_s = sc; }
             }
-            softmax_and_accum_v(&mut scores[0], max_s, n_active, v_base, q_inout[qi * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[0..MAX_TOKENS], max_s, n_active, v_base, q_inout[qi * D + h_off..].as_mut_ptr());
             qi += 1;
         }
     }
@@ -1693,9 +1659,9 @@ struct Scratch {
     tmp: Vec<f32>,        // [TILE * D]
     ff_hid: Vec<f32>,     // [TILE * FF]
     out_raw: Vec<f32>,    // [MAX_OUT_PATCHES * OUT_WIDTH]
-    scores: [[f32; MAX_TOKENS]; 4],
-    phase_cos: [f32; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
-    phase_sin: [f32; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
+    scores: Vec<f32>,
+    phase_cos: Vec<f32>,
+    phase_sin: Vec<f32>,
     qt: QuantTile,
     speeds: [f32; HEAD_DIM / 2],
     rope_cos: Vec<f32>,
@@ -1729,9 +1695,9 @@ impl Scratch {
             tmp: vec![0.0; TILE * D],
             ff_hid: vec![0.0; TILE * FF],
             out_raw: if HAS_BACK { vec![0.0; MAX_OUT_PATCHES * OUT_WIDTH] } else { Vec::new() },
-            scores: [[0.0; MAX_TOKENS]; 4],
-            phase_cos: [1.0; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
-            phase_sin: [0.0; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
+            scores: vec![0.0; 4 * MAX_TOKENS],
+            phase_cos: vec![1.0; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
+            phase_sin: vec![0.0; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
             qt: QuantTile::new(),
             speeds,
             rope_cos,
@@ -1753,11 +1719,11 @@ struct RunMeta {
     loc: [f32; MAX_ROWS],
     scale: [f32; MAX_ROWS],
     skip: [u8; MAX_ROWS],
-    attn_mask: [u8; MAX_ROW_TOKENS],
-    ctx_mask: [u8; MAX_ROWS * (MAX_CONTEXT / PATCH)],
-    pos_ids: [i32; MAX_TOKENS],
-    fut_cov_mask: [u8; MAX_TARGETS * MAX_HORIZON],
-    agg_mask: [u8; MAX_HORIZON],
+    attn_mask: Vec<u8>,
+    ctx_mask: Vec<u8>,
+    pos_ids: Vec<i32>,
+    fut_cov_mask: Vec<u8>,
+    agg_mask: Vec<u8>,
 }
 
 impl RunMeta {
@@ -1774,11 +1740,11 @@ impl RunMeta {
             loc: [0.0; MAX_ROWS],
             scale: [1.0; MAX_ROWS],
             skip: [0; MAX_ROWS],
-            attn_mask: [0; MAX_ROW_TOKENS],
-            ctx_mask: [0; MAX_ROWS * (MAX_CONTEXT / PATCH)],
-            pos_ids: [0; MAX_TOKENS],
-            fut_cov_mask: [0; MAX_TARGETS * MAX_HORIZON],
-            agg_mask: [0; MAX_HORIZON],
+            attn_mask: vec![0; MAX_ROW_TOKENS],
+            ctx_mask: vec![0; MAX_ROWS * (MAX_CONTEXT / PATCH)],
+            pos_ids: vec![0; MAX_TOKENS],
+            fut_cov_mask: vec![0; MAX_TARGETS * MAX_HORIZON],
+            agg_mask: vec![0; MAX_HORIZON],
         }
     }
 }
@@ -3119,8 +3085,15 @@ struct State {
     group_ov_scales: Vec<f32>,
 }
 
-thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State {
+struct SyncCell(UnsafeCell<*mut State>);
+unsafe impl Sync for SyncCell {}
+
+static STATE: SyncCell = SyncCell(UnsafeCell::new(std::ptr::null_mut()));
+
+#[cold]
+#[inline(never)]
+fn init_state() -> *mut State {
+    Box::into_raw(Box::new(State {
         weights: Vec::new(),
         ready: false,
         scratch: Scratch::new(),
@@ -3141,7 +3114,20 @@ thread_local! {
         group_ov_vals: Vec::new(),
         #[cfg(feature = "c3-mini")]
         group_ov_scales: Vec::new(),
-    });
+    }))
+}
+
+#[inline(always)]
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    unsafe {
+        let cell = STATE.0.get();
+        let mut ptr = *cell;
+        if ptr.is_null() {
+            ptr = init_state();
+            *cell = ptr;
+        }
+        f(&mut *ptr)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -3156,7 +3142,7 @@ pub extern "C" fn expected_weight_bytes() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn reserve_weights(size: usize) -> *mut u8 {
-    STATE.with_borrow_mut(|s| {
+    with_state(|s| {
         if size != TOTAL_BYTES || !s.weights.is_empty() {
             return std::ptr::null_mut();
         }
@@ -3167,7 +3153,7 @@ pub extern "C" fn reserve_weights(size: usize) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn finish_weights() -> i32 {
-    STATE.with_borrow_mut(|s| {
+    with_state(|s| {
         if s.ready || s.weights.len() != TOTAL_BYTES {
             return 0;
         }
@@ -3240,42 +3226,42 @@ pub extern "C" fn finish_weights() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn context_ptr() -> *mut f32 {
-    STATE.with_borrow_mut(|s| s.context.as_mut_ptr())
+    with_state(|s| s.context.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn future_cov_ptr() -> *mut f32 {
-    STATE.with_borrow_mut(|s| s.future_cov.as_mut_ptr())
+    with_state(|s| s.future_cov.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn text_embeds_ptr() -> *mut f32 {
-    STATE.with_borrow_mut(|s| s.text_embeds.as_mut_ptr())
+    with_state(|s| s.text_embeds.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn text_counts_ptr() -> *mut u32 {
-    STATE.with_borrow_mut(|s| s.text_counts.as_mut_ptr())
+    with_state(|s| s.text_counts.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn row_tags_ptr() -> *mut i32 {
-    STATE.with_borrow_mut(|s| s.row_tags.as_mut_ptr())
+    with_state(|s| s.row_tags.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn scale_hints_ptr() -> *mut f32 {
-    STATE.with_borrow_mut(|s| s.scale_hints.as_mut_ptr())
+    with_state(|s| s.scale_hints.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn agg_mask_ptr() -> *mut u8 {
-    STATE.with_borrow_mut(|s| s.agg_mask.as_mut_ptr())
+    with_state(|s| s.agg_mask.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn handoff_ptr() -> *mut u8 {
-    STATE.with_borrow_mut(|s| s.handoff.as_mut_ptr())
+    with_state(|s| s.handoff.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -3285,17 +3271,17 @@ pub extern "C" fn handoff_capacity() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn handoff_len() -> usize {
-    STATE.with_borrow(|s| s.handoff_len)
+    with_state(|s| s.handoff_len)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn result_ptr() -> *const f32 {
-    STATE.with_borrow(|s| s.result.as_ptr())
+    with_state(|s| s.result.as_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn agg_result_ptr() -> *const f32 {
-    STATE.with_borrow(|s| s.agg_result.as_ptr())
+    with_state(|s| s.agg_result.as_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -3313,7 +3299,7 @@ pub extern "C" fn run_forecast(
         return 0;
     }
     #[cfg(any(feature = "c3-mini", feature = "c3-small-front"))]
-    STATE.with_borrow_mut(|st| {
+    with_state(|st| {
         if !st.ready {
             return 0;
         }
@@ -3507,7 +3493,7 @@ pub extern "C" fn run_forecast_accurate(
         return 0;
     }
     #[cfg(feature = "c3-mini")]
-    STATE.with_borrow_mut(|st| {
+    with_state(|st| {
         if !st.ready {
             return 0;
         }
@@ -3668,7 +3654,7 @@ pub extern "C" fn run_back(handoff_bytes: usize) -> i32 {
         return 0;
     }
     #[cfg(all(feature = "c3-small-back", not(feature = "c3-mini"), not(feature = "c3-small-front")))]
-    STATE.with_borrow_mut(|st| {
+    with_state(|st| {
         if !st.ready {
             return 0;
         }
