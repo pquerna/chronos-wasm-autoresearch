@@ -1685,13 +1685,11 @@ fn compute_frame_features(ctx: &[f32], loc: f32, raw_scale: f32, out: &mut [f32;
 // --- Core Execution Scratch Arena ---
 
 struct Scratch {
-    state: Vec<f32>,      // [MAX_ROW_TOKENS * D]
-    prev_state: Vec<f32>, // lazily sized only on last-layer multi-row
-    k: Vec<f32>,          // [MAX_TOKENS * D]
-    v: Vec<f32>,          // [MAX_TOKENS * D]
-    q: Vec<f32>,          // [TILE * D]
-    q_buf: Vec<f32>,      // [MAX_TOKENS * D] when SINGLE_PASS_QKV (VARIANT_ID == 1 only)
-    norm: Vec<f32>,       // [TILE * D]
+    state: Vec<f32>, // [MAX_ROW_TOKENS * D]
+    k: Vec<f32>,     // [MAX_TOKENS * D]
+    v: Vec<f32>,     // [MAX_TOKENS * D]
+    q_buf: Vec<f32>, // [MAX_TOKENS * D] when SINGLE_PASS_QKV else [TILE * D]
+    norm: Vec<f32>,  // [TILE * D]
     tmp: Vec<f32>,        // [TILE * D]
     ff_hid: Vec<f32>,     // [TILE * FF]
     out_raw: Vec<f32>,    // [MAX_OUT_PATCHES * OUT_WIDTH]
@@ -1724,11 +1722,9 @@ impl Scratch {
         }
         Self {
             state: vec![0.0; MAX_ROW_TOKENS * D],
-            prev_state: Vec::new(),
             k: vec![0.0; MAX_TOKENS * D],
             v: vec![0.0; MAX_TOKENS * D],
-            q: vec![0.0; TILE * D],
-            q_buf: if SINGLE_PASS_QKV { vec![0.0; MAX_TOKENS * D] } else { Vec::new() },
+            q_buf: vec![0.0; if SINGLE_PASS_QKV { MAX_TOKENS } else { TILE } * D],
             norm: vec![0.0; TILE * D],
             tmp: vec![0.0; TILE * D],
             ff_hid: vec![0.0; TILE * FF],
@@ -1808,13 +1804,21 @@ fn run_encoder_layers(
         let n_out = if is_very_last { f } else { cur_tokens };
         let q_start = cur_tokens - n_out;
 
-        // If very last layer AND multi-row, save block_input for SeriesPhase angles_from_input!
+        // If very last layer AND multi-row, compute SeriesPhase angles from pre-TimeSelfAttention state.
         if is_very_last && n_rows > 1 {
-            let need = n_rows * cur_tokens * D;
-            if s.prev_state.len() < need {
-                s.prev_state.resize(need, 0.0);
-            }
-            s.prev_state[..need].copy_from_slice(&s.state[..need]);
+            compute_series_phase(
+                w,
+                loff + L_GRP_PHASE,
+                &s.state,
+                n_rows,
+                total_tokens,
+                &meta.ctx_mask,
+                meta.num_ctx_patches,
+                meta.num_text_tokens,
+                &s.speeds,
+                &mut s.phase_cos,
+                &mut s.phase_sin,
+            );
         }
 
         // 1. TimeSelfAttention (independent per row, tiled over TILE=32 for minimal scratch RAM)
@@ -1978,17 +1982,17 @@ fn run_encoder_layers(
                         &mut s.norm[..ch * D],
                     );
                     s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-                    q8_mat_prepared::<D, D>(w, loff + L_TIME_Q, &s.qt, ch, &mut s.q[..ch * D]);
+                    q8_mat_prepared::<D, D>(w, loff + L_TIME_Q, &s.qt, ch, &mut s.q_buf[..ch * D]);
                     for qi in 0..ch {
-                        let tok = &mut s.q[qi * D..(qi + 1) * D];
+                        let tok = &mut s.q_buf[qi * D..(qi + 1) * D];
                         for h in 0..HEADS {
                             let gain = read_f32_le(w, loff + L_TIME_LOGN + h * 4);
                             rms_norm_inplace_head(w, loff + L_TIME_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], logn_base * gain);
                         }
                         apply_time_rope_token(tok, meta.pos_ids[src_tok + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
                     }
-                    sdpa_heads_hm_inplace(&mut s.q[..ch * D], &s.k, &s.v, ch, n_active, &mut s.scores);
-                    s.qt.prepare::<D>(&s.q[..ch * D], ch);
+                    sdpa_heads_hm_inplace(&mut s.q_buf[..ch * D], &s.k, &s.v, ch, n_active, &mut s.scores);
+                    s.qt.prepare::<D>(&s.q_buf[..ch * D], ch);
                     q8_mat_prepared::<D, D>(w, loff + L_TIME_O, &s.qt, ch, &mut s.tmp[..ch * D]);
                     if is_very_last {
                         let src_base = row_off + src_tok * D;
@@ -2041,22 +2045,20 @@ fn run_encoder_layers(
             }
         } else {
             // Full multi-row GroupSelfAttention with SeriesPhase!
-            let src_slice = if is_very_last { &s.prev_state } else { &s.state };
-            compute_series_phase(
-                w,
-                loff + L_GRP_PHASE,
-                src_slice,
-                n_rows,
-                total_tokens,
-                &meta.ctx_mask,
-                meta.num_ctx_patches,
-                meta.num_text_tokens,
-                &s.speeds,
-                &mut s.phase_cos,
-                &mut s.phase_sin,
-            );
-            if VARIANT_ID == 3 && is_very_last {
-                s.prev_state = Vec::new();
+            if !is_very_last {
+                compute_series_phase(
+                    w,
+                    loff + L_GRP_PHASE,
+                    &s.state,
+                    n_rows,
+                    total_tokens,
+                    &meta.ctx_mask,
+                    meta.num_ctx_patches,
+                    meta.num_text_tokens,
+                    &s.speeds,
+                    &mut s.phase_cos,
+                    &mut s.phase_sin,
+                );
             }
             let unturned = if is_very_last { 0 } else { meta.num_text_tokens };
             let mask_offset = if is_very_last { total_tokens - f } else { 0 };
@@ -2083,13 +2085,13 @@ fn run_encoder_layers(
                 let g_logn = 1.0 + ((n_active as f32) / LOGN_REF_GROUP).ln() / LOGN_REF_GROUP.ln();
                 rms_norm_rows::<D>(w, loff + L_GRP_NORM, &g_in[..n_rows * D], n_rows, &mut s.norm[..n_rows * D]);
                 s.qt.prepare::<D>(&s.norm[..n_rows * D], n_rows);
-                q8_mat_prepared::<D, D>(w, loff + L_GRP_Q, &s.qt, n_rows, &mut s.q[..n_rows * D]);
+                q8_mat_prepared::<D, D>(w, loff + L_GRP_Q, &s.qt, n_rows, &mut s.q_buf[..n_rows * D]);
 
                 let turn_now = t >= unturned;
                 for r in 0..n_rows {
                     for h in 0..HEADS {
                         let gain = read_f32_le(w, loff + L_GRP_LOGN + h * 4);
-                        let qh = &mut s.q[r * D + h * HEAD_DIM..r * D + (h + 1) * HEAD_DIM];
+                        let qh = &mut s.q_buf[r * D + h * HEAD_DIM..r * D + (h + 1) * HEAD_DIM];
                         rms_norm_inplace_head(w, loff + L_GRP_QNORM, qh, g_logn * gain);
                         if turn_now {
                             let pb = (r * HEADS + h) * half;
@@ -2133,14 +2135,14 @@ fn run_encoder_layers(
                 }
 
                 sdpa_heads_hm_inplace(
-                    &mut s.q[..n_rows * D],
+                    &mut s.q_buf[..n_rows * D],
                     &s.k,
                     &s.v,
                     n_rows,
                     n_active,
                     &mut s.scores,
                 );
-                s.qt.prepare::<D>(&s.q[..n_rows * D], n_rows);
+                s.qt.prepare::<D>(&s.q_buf[..n_rows * D], n_rows);
                 q8_mat_prepared::<D, D>(w, loff + L_GRP_O, &s.qt, n_rows, &mut s.tmp[..n_rows * D]);
                 for r in 0..n_rows {
                     add_slice(
@@ -2898,16 +2900,16 @@ fn run_aggregation_head(
             let ch = (seq_len - qi_base).min(TILE);
             rms_norm_rows::<D>(w, aoff + A_ATTN_NORM, &hidden[qi_base * D..(qi_base + ch) * D], ch, &mut s.norm[..ch * D]);
             s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-            agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_Q, &s.qt, ch, &mut s.q[..ch * D]);
+            agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_Q, &s.qt, ch, &mut s.q_buf[..ch * D]);
             for qi in 0..ch {
-                let tok = &mut s.q[qi * D..(qi + 1) * D];
+                let tok = &mut s.q_buf[qi * D..(qi + 1) * D];
                 for h in 0..HEADS {
                     rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
                 }
                 apply_time_rope_token(tok, pos_ids[qi_base + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
             }
-            sdpa_heads_hm_inplace(&mut s.q[..ch * D], k_heads, v_heads, ch, n_active, &mut s.scores);
-            s.qt.prepare::<D>(&s.q[..ch * D], ch);
+            sdpa_heads_hm_inplace(&mut s.q_buf[..ch * D], k_heads, v_heads, ch, n_active, &mut s.scores);
+            s.qt.prepare::<D>(&s.q_buf[..ch * D], ch);
             agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_O, &s.qt, ch, &mut s.tmp[..ch * D]);
             add_slice(&mut hidden[qi_base * D..(qi_base + ch) * D], &s.tmp[..ch * D]);
             qi_base += ch;
