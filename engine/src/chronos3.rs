@@ -572,6 +572,7 @@ fn fp16_mat_bias<const IN: usize, const OUT: usize>(
     x: &[f32],
     n: usize,
     y: &mut [f32],
+    add: bool,
 ) {
     let row_bytes = IN * 2;
     let w_slice = &w[w_off..w_off + OUT * row_bytes];
@@ -583,16 +584,16 @@ fn fp16_mat_bias<const IN: usize, const OUT: usize>(
             let xp = x[token * IN..].as_ptr();
             let yp = &mut y[token * OUT..];
             if rem >= 8 {
-                fp16_tile_16::<IN, OUT, 8>(w_slice, b_slice, xp, yp);
+                fp16_tile_16::<IN, OUT, 8>(w_slice, b_slice, xp, yp, add);
                 token += 8;
             } else if rem >= 4 {
-                fp16_tile_16::<IN, OUT, 4>(w_slice, b_slice, xp, yp);
+                fp16_tile_16::<IN, OUT, 4>(w_slice, b_slice, xp, yp, add);
                 token += 4;
             } else {
                 match rem {
-                    1 => fp16_tile_16::<IN, OUT, 1>(w_slice, b_slice, xp, yp),
-                    2 => fp16_tile_16::<IN, OUT, 2>(w_slice, b_slice, xp, yp),
-                    _ => fp16_tile_16::<IN, OUT, 3>(w_slice, b_slice, xp, yp),
+                    1 => fp16_tile_16::<IN, OUT, 1>(w_slice, b_slice, xp, yp, add),
+                    2 => fp16_tile_16::<IN, OUT, 2>(w_slice, b_slice, xp, yp, add),
+                    _ => fp16_tile_16::<IN, OUT, 3>(w_slice, b_slice, xp, yp, add),
                 }
                 break;
             }
@@ -609,7 +610,11 @@ fn fp16_mat_bias<const IN: usize, const OUT: usize>(
                     let h = u16::from_le_bytes([w[roff + j * 2], w[roff + j * 2 + 1]]);
                     sum += f16_to_f32(h) * xr[j];
                 }
-                yr[r] = sum;
+                if add {
+                    yr[r] += sum;
+                } else {
+                    yr[r] = sum;
+                }
             }
         }
     }
@@ -620,6 +625,7 @@ fn fp16_tile_16<const IN: usize, const OUT: usize, const TOKENS: usize>(
     b_slice: &[u8],
     xp: *const f32,
     y: &mut [f32],
+    add: bool,
 ) {
     let row_bytes = IN * 2;
     let w_base = w_slice.as_ptr();
@@ -643,11 +649,20 @@ fn fp16_tile_16<const IN: usize, const OUT: usize, const TOKENS: usize>(
                 }
             }
             let bias = f32::from_le_bytes(*(b_base.add(r * 4) as *const [u8; 4]));
-            for k in 0..TOKENS {
-                let s = acc[k];
-                let dot = (f32x4_extract_lane::<0>(s) + f32x4_extract_lane::<1>(s))
-                    + (f32x4_extract_lane::<2>(s) + f32x4_extract_lane::<3>(s));
-                y[k * OUT + r] = dot + bias;
+            if add {
+                for k in 0..TOKENS {
+                    let s = acc[k];
+                    let dot = (f32x4_extract_lane::<0>(s) + f32x4_extract_lane::<1>(s))
+                        + (f32x4_extract_lane::<2>(s) + f32x4_extract_lane::<3>(s));
+                    y[k * OUT + r] += dot + bias;
+                }
+            } else {
+                for k in 0..TOKENS {
+                    let s = acc[k];
+                    let dot = (f32x4_extract_lane::<0>(s) + f32x4_extract_lane::<1>(s))
+                        + (f32x4_extract_lane::<2>(s) + f32x4_extract_lane::<3>(s));
+                    y[k * OUT + r] = dot + bias;
+                }
             }
         }
     }
@@ -1620,6 +1635,9 @@ fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
                 &mut s.phase_cos,
                 &mut s.phase_sin,
             );
+            if VARIANT_ID == 3 && is_very_last {
+                s.prev_state = Vec::new();
+            }
             let unturned = if is_very_last { 0 } else { meta.num_text_tokens };
             let mask_offset = if is_very_last { total_tokens - f } else { 0 };
             let half = HEAD_DIM / 2;
@@ -1898,11 +1916,10 @@ fn run_front_stage(
                 }
             }
             let dst_off = (num_text_tokens + p_base) * D;
-            fp16_mat_bias::<IN_WIDTH, FF>(w, OFF_IN_HID_W, OFF_IN_HID_B, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF]);
+            fp16_mat_bias::<IN_WIDTH, FF>(w, OFF_IN_HID_W, OFF_IN_HID_B, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF], false);
             silu_inplace(&mut s.ff_hid[..ch * FF]);
-            fp16_mat_bias::<FF, D>(w, OFF_IN_OUT_W, OFF_IN_OUT_B, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D]);
-            fp16_mat_bias::<IN_WIDTH, D>(w, OFF_IN_RES_W, OFF_IN_RES_B, &patches[..ch * IN_WIDTH], ch, &mut s.tmp[..ch * D]);
-            add_slice(&mut row_st[dst_off..dst_off + ch * D], &s.tmp[..ch * D]);
+            fp16_mat_bias::<FF, D>(w, OFF_IN_OUT_W, OFF_IN_OUT_B, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D], false);
+            fp16_mat_bias::<IN_WIDTH, D>(w, OFF_IN_RES_W, OFF_IN_RES_B, &patches[..ch * IN_WIDTH], ch, &mut row_st[dst_off..dst_off + ch * D], true);
             p_base += ch;
         }
 
@@ -1935,11 +1952,10 @@ fn run_front_stage(
                 meta.attn_mask[r * total_tokens + num_text_tokens + c + 1 + p] = 1;
             }
             let dst_off = (num_text_tokens + c + 1 + f_base) * D;
-            fp16_mat_bias::<IN_WIDTH, FF>(w, OFF_IN_HID_W, OFF_IN_HID_B, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF]);
+            fp16_mat_bias::<IN_WIDTH, FF>(w, OFF_IN_HID_W, OFF_IN_HID_B, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF], false);
             silu_inplace(&mut s.ff_hid[..ch * FF]);
-            fp16_mat_bias::<FF, D>(w, OFF_IN_OUT_W, OFF_IN_OUT_B, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D]);
-            fp16_mat_bias::<IN_WIDTH, D>(w, OFF_IN_RES_W, OFF_IN_RES_B, &patches[..ch * IN_WIDTH], ch, &mut s.tmp[..ch * D]);
-            add_slice(&mut row_st[dst_off..dst_off + ch * D], &s.tmp[..ch * D]);
+            fp16_mat_bias::<FF, D>(w, OFF_IN_OUT_W, OFF_IN_OUT_B, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D], false);
+            fp16_mat_bias::<IN_WIDTH, D>(w, OFF_IN_RES_W, OFF_IN_RES_B, &patches[..ch * IN_WIDTH], ch, &mut row_st[dst_off..dst_off + ch * D], true);
             f_base += ch;
         }
 
@@ -1955,49 +1971,43 @@ fn run_front_stage(
             let cnt = text_counts[r] as usize;
             let tag = row_tags[r];
             let has_tag = any_tags && tag >= 0 && (tag as usize) < NUM_ROW_TAGS;
-            let mut slot_in = vec![0.0f32; max_text_slots * TEXT_EMBED_DIM];
-            let mut slot_vis = [0u8; MAX_TEXT_SLOTS];
             for k in 0..cnt {
                 let src_off = (text_offsets[r] + k) * TEXT_EMBED_DIM;
-                slot_in[k * TEXT_EMBED_DIM..(k + 1) * TEXT_EMBED_DIM]
+                s.k[k * TEXT_EMBED_DIM..(k + 1) * TEXT_EMBED_DIM]
                     .copy_from_slice(&text_embeds_buf[src_off..src_off + TEXT_EMBED_DIM]);
-                slot_vis[k] = 1;
             }
             if has_tag {
                 let tag_slot = cnt;
                 let tag_off = OFF_TEXT_TAGS + (tag as usize) * TEXT_EMBED_DIM * 4;
                 for j in 0..TEXT_EMBED_DIM {
-                    slot_in[tag_slot * TEXT_EMBED_DIM + j] = read_f32_le(w, tag_off + j * 4);
+                    s.k[tag_slot * TEXT_EMBED_DIM + j] = read_f32_le(w, tag_off + j * 4);
                 }
-                slot_vis[tag_slot] = 1;
             }
             let total_filled = cnt + usize::from(has_tag);
             if total_filled > 0 {
-                // Project filled slots through TextPrefix.projector (Q8_G64 + SiLU)
-                let mut proj_out = vec![0.0f32; total_filled * D];
+                // Project filled slots through TextPrefix.projector (Q8_G64 + SiLU) directly into row_st
                 let mut st_i = 0;
                 while st_i < total_filled {
                     let ch = (total_filled - st_i).min(TILE);
-                    s.qt.prepare::<TEXT_EMBED_DIM>(&slot_in[st_i * TEXT_EMBED_DIM..(st_i + ch) * TEXT_EMBED_DIM], ch);
+                    s.qt.prepare::<TEXT_EMBED_DIM>(&s.k[st_i * TEXT_EMBED_DIM..(st_i + ch) * TEXT_EMBED_DIM], ch);
                     q8_mat_prepared::<TEXT_EMBED_DIM, FF>(w, OFF_TEXT_PROJ_HID_W, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
                     add_bias_bytes(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_TEXT_PROJ_HID_B);
                     silu_inplace(&mut s.ff_hid[..ch * FF]);
                     q8_mat_prepared::<TEXT_EMBED_DIM, D>(w, OFF_TEXT_PROJ_RES_W, &s.qt, ch, &mut s.tmp[..ch * D]);
                     add_bias_bytes(&mut s.tmp[..ch * D], ch, D, w, OFF_TEXT_PROJ_RES_B);
                     s.qt.prepare::<FF>(&s.ff_hid[..ch * FF], ch);
-                    q8_mat_prepared::<FF, D>(w, OFF_TEXT_PROJ_OUT_W, &s.qt, ch, &mut proj_out[st_i * D..(st_i + ch) * D]);
-                    add_bias_bytes(&mut proj_out[st_i * D..(st_i + ch) * D], ch, D, w, OFF_TEXT_PROJ_OUT_B);
-                    add_slice(&mut proj_out[st_i * D..(st_i + ch) * D], &s.tmp[..ch * D]);
+                    let dst = &mut row_st[(1 + st_i) * D..(1 + st_i + ch) * D];
+                    q8_mat_prepared::<FF, D>(w, OFF_TEXT_PROJ_OUT_W, &s.qt, ch, dst);
+                    add_bias_bytes(dst, ch, D, w, OFF_TEXT_PROJ_OUT_B);
+                    add_slice(dst, &s.tmp[..ch * D]);
                     st_i += ch;
                 }
-                for k in 0..max_text_slots {
-                    if slot_vis[k] != 0 {
-                        row_st[(1 + k) * D..(2 + k) * D].copy_from_slice(&proj_out[k * D..(k + 1) * D]);
-                        meta.attn_mask[r * total_tokens + 1 + k] = 1;
-                    } else {
-                        row_st[(1 + k) * D..(2 + k) * D].copy_from_slice(&sentinel);
-                        meta.attn_mask[r * total_tokens + 1 + k] = 0;
-                    }
+                for k in 0..total_filled {
+                    meta.attn_mask[r * total_tokens + 1 + k] = 1;
+                }
+                for k in total_filled..max_text_slots {
+                    row_st[(1 + k) * D..(2 + k) * D].copy_from_slice(&sentinel);
+                    meta.attn_mask[r * total_tokens + 1 + k] = 0;
                 }
             } else {
                 // No filled slots: slot 0 visible as sentinel, rest hidden
@@ -2016,11 +2026,10 @@ fn run_front_stage(
         } else {
             let mut f_in = [0.0f32; FRAME_IN];
             compute_frame_features(row_ctx, loc, scale, &mut f_in, &mut s.sort_buf);
-            fp16_mat_bias::<FRAME_IN, FF>(w, OFF_FRAME_HID_W, OFF_FRAME_HID_B, &f_in, 1, &mut s.ff_hid[..FF]);
+            fp16_mat_bias::<FRAME_IN, FF>(w, OFF_FRAME_HID_W, OFF_FRAME_HID_B, &f_in, 1, &mut s.ff_hid[..FF], false);
             silu_inplace(&mut s.ff_hid[..FF]);
-            fp16_mat_bias::<FF, D>(w, OFF_FRAME_OUT_W, OFF_FRAME_OUT_B, &s.ff_hid[..FF], 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D]);
-            fp16_mat_bias::<FRAME_IN, D>(w, OFF_FRAME_RES_W, OFF_FRAME_RES_B, &f_in, 1, &mut s.tmp[..D]);
-            add_slice(&mut row_st[frame_slot * D..(frame_slot + 1) * D], &s.tmp[..D]);
+            fp16_mat_bias::<FF, D>(w, OFF_FRAME_OUT_W, OFF_FRAME_OUT_B, &s.ff_hid[..FF], 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D], false);
+            fp16_mat_bias::<FRAME_IN, D>(w, OFF_FRAME_RES_W, OFF_FRAME_RES_B, &f_in, 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D], true);
         }
     }
 
@@ -2042,6 +2051,9 @@ fn run_front_stage(
 // --- Back Decode + Monotone Quantiles + AggregationHead (HAS_BACK) ---
 
 #[cfg(any(feature = "c3-mini", feature = "c3-small-back"))]
+const AGG_KV_CAP: usize = (3 + MAX_OUT_PATCHES) * D;
+
+#[cfg(any(feature = "c3-mini", feature = "c3-small-back"))]
 fn run_back_stage(
     w: &[u8],
     meta: &RunMeta,
@@ -2052,29 +2064,33 @@ fn run_back_stage(
     let f = meta.num_out_patches;
     let horizon = meta.horizon;
     let n_targets = meta.n_targets;
-
-    // Normalize the f forecast tokens per target row (state already compacted to f tokens/row)
-    let mut norm_q = vec![0.0f32; Q * f * PATCH];
+    let h_full = f * PATCH;
 
     for r in 0..n_targets {
-        let mut f_norm = vec![0.0f32; f * D];
-        rms_norm_rows::<D>(w, OFF_FINAL_NORM, &s.state[r * f * D..(r + 1) * f * D], f, &mut f_norm);
+        // Normalize the f forecast tokens per target row into s.v[2 * AGG_KV_CAP .. 2 * AGG_KV_CAP + f * D]
+        let f_norm_off = 2 * AGG_KV_CAP;
+        rms_norm_rows::<D>(
+            w,
+            OFF_FINAL_NORM,
+            &s.state[r * f * D..(r + 1) * f * D],
+            f,
+            &mut s.v[f_norm_off..f_norm_off + f * D],
+        );
 
-        // output_patch_embedding (FP16 weights, SiLU) -> s.out_raw[..f * OUT_WIDTH]
+        // output_patch_embedding (FP16 weights, SiLU) + fused residual -> s.out_raw[..f * OUT_WIDTH]
         let mut pt = 0;
         while pt < f {
             let ch = (f - pt).min(TILE);
-            fp16_mat_bias::<D, FF>(w, OFF_OUT_HID_W, OFF_OUT_HID_B, &f_norm[pt * D..], ch, &mut s.ff_hid[..ch * FF]);
+            let fn_slice = &s.v[f_norm_off + pt * D..f_norm_off + (pt + ch) * D];
+            fp16_mat_bias::<D, FF>(w, OFF_OUT_HID_W, OFF_OUT_HID_B, fn_slice, ch, &mut s.ff_hid[..ch * FF], false);
             silu_inplace(&mut s.ff_hid[..ch * FF]);
-            fp16_mat_bias::<FF, OUT_WIDTH>(w, OFF_OUT_OUT_W, OFF_OUT_OUT_B, &s.ff_hid[..ch * FF], ch, &mut s.out_raw[pt * OUT_WIDTH..]);
+            fp16_mat_bias::<FF, OUT_WIDTH>(w, OFF_OUT_OUT_W, OFF_OUT_OUT_B, &s.ff_hid[..ch * FF], ch, &mut s.out_raw[pt * OUT_WIDTH..], false);
+            fp16_mat_bias::<D, OUT_WIDTH>(w, OFF_OUT_RES_W, OFF_OUT_RES_B, fn_slice, ch, &mut s.out_raw[pt * OUT_WIDTH..], true);
             pt += ch;
         }
-        let mut res_buf = vec![0.0f32; f * OUT_WIDTH];
-        fp16_mat_bias::<D, OUT_WIDTH>(w, OFF_OUT_RES_W, OFF_OUT_RES_B, &f_norm, f, &mut res_buf);
-        add_slice(&mut s.out_raw[..f * OUT_WIDTH], &res_buf);
 
-        // Rearrange (f, Q, P) -> (Q, f*P) and apply exact monotone softplus quantile head (patch-contiguous SIMD)
-        let h_full = f * PATCH;
+        // Rearrange (f, Q, P) -> (Q, f*P) in s.k[AGG_KV_CAP..] and apply exact monotone softplus quantile head
+        let norm_q = &mut s.k[AGG_KV_CAP..AGG_KV_CAP + Q * h_full];
         for p in 0..f {
             let raw_base = p * OUT_WIDTH;
             let dst_step_off = p * PATCH;
@@ -2131,13 +2147,12 @@ fn run_back_stage(
         let loc = meta.loc[r];
         let scale = meta.scale[r];
         let skip = meta.skip[r] != 0;
+        let dst = &mut result_out[r * Q * horizon..(r + 1) * Q * horizon];
 
-        // Optional AggregationHead (uses final_normed forecast_embeds and normalized norm_q)
+        // Optional AggregationHead (uses s.v[f_norm_off..] and s.k[AGG_KV_CAP..], pre-computes sinh into dst)
         if meta.has_agg {
             run_aggregation_head(
                 w,
-                &f_norm,
-                &norm_q,
                 f,
                 horizon,
                 &meta.agg_mask[..horizon],
@@ -2147,19 +2162,32 @@ fn run_back_stage(
                 skip,
                 s,
                 &mut agg_out[r * 3 * Q..(r + 1) * 3 * Q],
+                dst,
             );
         }
 
         // Inverse InstanceNorm + exact cummax along Q -> result_out[r, q, step]
-        let dst = &mut result_out[r * Q * horizon..(r + 1) * Q * horizon];
-        for step in 0..horizon {
-            let mut prev = f32::NEG_INFINITY;
-            for q in 0..Q {
-                let z = norm_q[q * h_full + step];
-                let val = (if skip { z } else { z.sinh() }) * scale + loc;
-                let mono = if q == 0 || val >= prev { val } else { prev };
-                prev = mono;
-                dst[q * horizon + step] = mono;
+        if meta.has_agg && !skip {
+            for step in 0..horizon {
+                let mut prev = f32::NEG_INFINITY;
+                for q in 0..Q {
+                    let val = dst[q * horizon + step] * scale + loc;
+                    let mono = if q == 0 || val >= prev { val } else { prev };
+                    prev = mono;
+                    dst[q * horizon + step] = mono;
+                }
+            }
+        } else {
+            let norm_q = &s.k[AGG_KV_CAP..AGG_KV_CAP + Q * h_full];
+            for step in 0..horizon {
+                let mut prev = f32::NEG_INFINITY;
+                for q in 0..Q {
+                    let z = norm_q[q * h_full + step];
+                    let val = (if skip { z } else { z.sinh() }) * scale + loc;
+                    let mono = if q == 0 || val >= prev { val } else { prev };
+                    prev = mono;
+                    dst[q * horizon + step] = mono;
+                }
             }
         }
     }
@@ -2168,8 +2196,6 @@ fn run_back_stage(
 #[cfg(any(feature = "c3-mini", feature = "c3-small-back"))]
 fn run_aggregation_head(
     w: &[u8],
-    forecast_embeds: &[f32], // [f, D]
-    norm_q: &[f32],          // [Q, f*PATCH]
     f: usize,
     horizon: usize,
     agg_mask: &[u8],
@@ -2178,7 +2204,8 @@ fn run_aggregation_head(
     scale: f32,
     skip: bool,
     s: &mut Scratch,
-    out_3q: &mut [f32], // [3, Q]: 0=sum, 1=max, 2=min
+    out_3q: &mut [f32],     // [3, Q]: 0=sum, 1=max, 2=min
+    result_dst: &mut [f32], // [Q, horizon]: pre-filled with sinh(norm_q) when !skip
 ) {
     let h_full = f * PATCH;
     let mut eff_mask = [0u8; MAX_HORIZON];
@@ -2191,79 +2218,109 @@ fn run_aggregation_head(
     }
     let ns_f = (num_steps.max(1)) as f32;
 
-    // 1. masked_aggregates on normalized per-step quantiles
+    // 1. masked_aggregates on normalized per-step quantiles (also caches sinh into result_dst)
     let mut per_mean = [0.0f32; Q];
     let mut per_max = [0.0f32; Q];
     let mut per_min = [0.0f32; Q];
-    for q in 0..Q {
-        if num_steps == 0 {
-            per_mean[q] = 0.0;
-            per_max[q] = 0.0;
-            per_min[q] = 0.0;
-        } else {
-            let mut sum_val = 0.0f64;
-            let mut mx = f32::NEG_INFINITY;
-            let mut mn = f32::INFINITY;
-            for t in 0..horizon {
-                if eff_mask[t] == 0 {
-                    continue;
+    {
+        let norm_q = &s.k[AGG_KV_CAP..AGG_KV_CAP + Q * h_full];
+        for q in 0..Q {
+            let nq_row = &norm_q[q * h_full..q * h_full + horizon];
+            if num_steps == 0 {
+                per_mean[q] = 0.0;
+                per_max[q] = 0.0;
+                per_min[q] = 0.0;
+                if !skip {
+                    let dst_row = &mut result_dst[q * horizon..(q + 1) * horizon];
+                    for t in 0..horizon {
+                        dst_row[t] = nq_row[t].sinh();
+                    }
                 }
-                let x = norm_q[q * h_full + t];
-                let v = if skip { x } else { x.clamp(-80.0, 80.0).sinh() };
-                sum_val += v as f64;
-                if x > mx { mx = x; }
-                if x < mn { mn = x; }
+            } else {
+                let mut sum_val = 0.0f64;
+                let mut mx = f32::NEG_INFINITY;
+                let mut mn = f32::INFINITY;
+                if !skip {
+                    let dst_row = &mut result_dst[q * horizon..(q + 1) * horizon];
+                    for t in 0..horizon {
+                        let x = nq_row[t];
+                        let sv = x.sinh();
+                        dst_row[t] = sv;
+                        if eff_mask[t] != 0 {
+                            let v = if x.abs() <= 80.0 { sv } else { x.clamp(-80.0, 80.0).sinh() };
+                            sum_val += v as f64;
+                            if x > mx { mx = x; }
+                            if x < mn { mn = x; }
+                        }
+                    }
+                } else {
+                    for t in 0..horizon {
+                        if eff_mask[t] == 0 {
+                            continue;
+                        }
+                        let x = nq_row[t];
+                        sum_val += x as f64;
+                        if x > mx { mx = x; }
+                        if x < mn { mn = x; }
+                    }
+                }
+                let mean_v = (sum_val / (ns_f as f64)) as f32;
+                per_mean[q] = if skip { mean_v } else { mean_v.asinh() };
+                per_max[q] = mx;
+                per_min[q] = mn;
             }
-            let mean_v = (sum_val / (ns_f as f64)) as f32;
-            per_mean[q] = if skip { mean_v } else { mean_v.asinh() };
-            per_max[q] = mx;
-            per_min[q] = mn;
         }
     }
 
-    // 2. Build token_block inputs: [forecast_embeds(D), patched_mask(16), log1p(num_steps)(1), zero_pad]
+    // 2. Build token_block inputs in idle s.out_raw[..f * AGG_TOK_PAD]: [forecast_embeds(D), patched_mask(16), log1p(num_steps)(1), zero_pad]
     let log_steps = (num_steps as f32).ln_1p();
-    let mut tok_in = vec![0.0f32; f * AGG_TOK_PAD];
     let mut keep = [0u8; 3 + MAX_OUT_PATCHES];
     keep[0] = 1;
     keep[1] = 1;
     keep[2] = 1;
-    for p in 0..f {
-        let dst = &mut tok_in[p * AGG_TOK_PAD..(p + 1) * AGG_TOK_PAD];
-        dst[..D].copy_from_slice(&forecast_embeds[p * D..(p + 1) * D]);
-        let mut p_any = false;
-        for j in 0..PATCH {
-            let step = p * PATCH + j;
-            if step < horizon && eff_mask[step] != 0 {
-                dst[D + j] = 1.0;
-                p_any = true;
+    {
+        let (_, v_rest) = s.v.split_at_mut(AGG_KV_CAP);
+        let (hidden, f_norm_slice) = v_rest.split_at_mut(AGG_KV_CAP);
+        let tok_in = &mut s.out_raw[..f * AGG_TOK_PAD];
+        for p in 0..f {
+            let dst = &mut tok_in[p * AGG_TOK_PAD..(p + 1) * AGG_TOK_PAD];
+            dst[..D].copy_from_slice(&f_norm_slice[p * D..(p + 1) * D]);
+            let mut p_any = false;
+            for j in 0..PATCH {
+                let step = p * PATCH + j;
+                if step < horizon && eff_mask[step] != 0 {
+                    dst[D + j] = 1.0;
+                    p_any = true;
+                } else {
+                    dst[D + j] = 0.0;
+                }
+            }
+            dst[D + PATCH] = log_steps;
+            dst[D + PATCH + 1..AGG_TOK_PAD].fill(0.0);
+            keep[3 + p] = u8::from(p_any);
+        }
+
+        // token_block ResidualBlock(AGG_TOK_PAD -> FF -> D) -> hidden[(3..3+f)*D]
+        for q_i in 0..3 {
+            for j in 0..D {
+                hidden[q_i * D + j] = read_f32_le(w, OFF_AGG_QUERIES + (q_i * D + j) * 4);
             }
         }
-        dst[D + PATCH] = log_steps;
-        keep[3 + p] = u8::from(p_any);
-    }
-
-    // token_block ResidualBlock(AGG_TOK_PAD -> FF -> D)
-    let mut hidden = vec![0.0f32; (3 + f) * D];
-    for q_i in 0..3 {
-        for j in 0..D {
-            hidden[q_i * D + j] = read_f32_le(w, OFF_AGG_QUERIES + (q_i * D + j) * 4);
+        let mut pt = 0;
+        while pt < f {
+            let ch = (f - pt).min(TILE);
+            s.qt.prepare::<AGG_TOK_PAD>(&tok_in[pt * AGG_TOK_PAD..(pt + ch) * AGG_TOK_PAD], ch);
+            agg_q_mat_prepared::<AGG_TOK_PAD, FF>(w, OFF_AGG_TOK_HID_W, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
+            add_bias_bytes(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_AGG_TOK_HID_B);
+            silu_inplace(&mut s.ff_hid[..ch * FF]);
+            agg_q_mat_prepared::<AGG_TOK_PAD, D>(w, OFF_AGG_TOK_RES_W, &s.qt, ch, &mut s.tmp[..ch * D]);
+            add_bias_bytes(&mut s.tmp[..ch * D], ch, D, w, OFF_AGG_TOK_RES_B);
+            s.qt.prepare::<FF>(&s.ff_hid[..ch * FF], ch);
+            agg_q_mat_prepared::<FF, D>(w, OFF_AGG_TOK_OUT_W, &s.qt, ch, &mut hidden[(3 + pt) * D..(3 + pt + ch) * D]);
+            add_bias_bytes(&mut hidden[(3 + pt) * D..(3 + pt + ch) * D], ch, D, w, OFF_AGG_TOK_OUT_B);
+            add_slice(&mut hidden[(3 + pt) * D..(3 + pt + ch) * D], &s.tmp[..ch * D]);
+            pt += ch;
         }
-    }
-    let mut pt = 0;
-    while pt < f {
-        let ch = (f - pt).min(TILE);
-        s.qt.prepare::<AGG_TOK_PAD>(&tok_in[pt * AGG_TOK_PAD..(pt + ch) * AGG_TOK_PAD], ch);
-        agg_q_mat_prepared::<AGG_TOK_PAD, FF>(w, OFF_AGG_TOK_HID_W, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
-        add_bias_bytes(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_AGG_TOK_HID_B);
-        silu_inplace(&mut s.ff_hid[..ch * FF]);
-        agg_q_mat_prepared::<AGG_TOK_PAD, D>(w, OFF_AGG_TOK_RES_W, &s.qt, ch, &mut s.tmp[..ch * D]);
-        add_bias_bytes(&mut s.tmp[..ch * D], ch, D, w, OFF_AGG_TOK_RES_B);
-        s.qt.prepare::<FF>(&s.ff_hid[..ch * FF], ch);
-        agg_q_mat_prepared::<FF, D>(w, OFF_AGG_TOK_OUT_W, &s.qt, ch, &mut hidden[(3 + pt) * D..(3 + pt + ch) * D]);
-        add_bias_bytes(&mut hidden[(3 + pt) * D..(3 + pt + ch) * D], ch, D, w, OFF_AGG_TOK_OUT_B);
-        add_slice(&mut hidden[(3 + pt) * D..(3 + pt + ch) * D], &s.tmp[..ch * D]);
-        pt += ch;
     }
 
     // 3. Two layers of TimeSelfAttention(logn=False) + FeedForward
@@ -2272,10 +2329,11 @@ fn run_aggregation_head(
     let head_stride = n_active * HEAD_DIM;
     let mut pos_ids = [0i32; 3 + MAX_OUT_PATCHES];
     for i in 0..seq_len {
-        pos_ids[i] = (i as i32 - 2).max(0); // [0, 0, 0, 1, 2, ...] wait: check aggregation.py:105!
+        pos_ids[i] = (i as i32 - 2).max(0);
     }
-    // Exact check of aggregation.py:105: torch.arange(1 - 3, f + 1).clamp_min(0) = [-2,-1,0,1,...,f] -> [0,0,0,1,2,...,f]!
-    // YES! i=0->-2->0, i=1->-1->0, i=2->0->0, i=3->1, ..., i=3+p->p+1!
+    let k_heads = &mut s.k[..AGG_KV_CAP];
+    let (v_heads, v_rest) = s.v.split_at_mut(AGG_KV_CAP);
+    let (hidden, _) = v_rest.split_at_mut(AGG_KV_CAP);
     for pair in 0..2 {
         let aoff = OFF_AGG_LAYERS + pair * AGG_LAYER_STRIDE;
         let mut active_idx = 0usize;
@@ -2298,7 +2356,7 @@ fn run_aggregation_head(
                 apply_time_rope_token(tok, pos_ids[ti], &s.rope_cos, &s.rope_sin, &s.speeds);
                 for h in 0..HEADS {
                     let dst_off = h * head_stride + k_idx * HEAD_DIM;
-                    s.k[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                    k_heads[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
                 }
                 k_idx += 1;
             }
@@ -2312,7 +2370,7 @@ fn run_aggregation_head(
                 let tok = &s.tmp[local * D..(local + 1) * D];
                 for h in 0..HEADS {
                     let dst_off = h * head_stride + v_idx * HEAD_DIM;
-                    s.v[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                    v_heads[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
                 }
                 v_idx += 1;
             }
@@ -2332,7 +2390,7 @@ fn run_aggregation_head(
                 }
                 apply_time_rope_token(tok, pos_ids[qi_base + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
             }
-            sdpa_heads_hm(&s.q[..ch * D], &s.k, &s.v, ch, n_active, &mut s.norm[..ch * D], &mut s.scores);
+            sdpa_heads_hm(&s.q[..ch * D], k_heads, v_heads, ch, n_active, &mut s.norm[..ch * D], &mut s.scores);
             s.qt.prepare::<D>(&s.norm[..ch * D], ch);
             agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_O, &s.qt, ch, &mut s.tmp[..ch * D]);
             add_slice(&mut hidden[qi_base * D..(qi_base + ch) * D], &s.tmp[..ch * D]);
@@ -2361,10 +2419,8 @@ fn run_aggregation_head(
     add_bias_bytes(&mut s.ff_hid[..3 * FF], 3, FF, w, OFF_AGG_OUT_HID_B);
     silu_inplace(&mut s.ff_hid[..3 * FF]);
     let mut corr = [0.0f32; 3 * Q];
-    let mut corr_res = [0.0f32; 3 * Q];
-    fp16_mat_bias::<FF, Q>(w, OFF_AGG_OUT_OUT_W, OFF_AGG_OUT_OUT_B, &s.ff_hid[..3 * FF], 3, &mut corr);
-    fp16_mat_bias::<D, Q>(w, OFF_AGG_OUT_RES_W, OFF_AGG_OUT_RES_B, &s.norm[..3 * D], 3, &mut corr_res);
-    add_slice(&mut corr, &corr_res);
+    fp16_mat_bias::<FF, Q>(w, OFF_AGG_OUT_OUT_W, OFF_AGG_OUT_OUT_B, &s.ff_hid[..3 * FF], 3, &mut corr, false);
+    fp16_mat_bias::<D, Q>(w, OFF_AGG_OUT_RES_W, OFF_AGG_OUT_RES_B, &s.norm[..3 * D], 3, &mut corr, true);
 
     // 5. Gated residual + clamp min <= mean <= max + inverse norm + sum=mean*num_steps + cummax
     let gate = 1.0 - 1.0 / ns_f;
