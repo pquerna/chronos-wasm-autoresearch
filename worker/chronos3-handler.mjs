@@ -815,6 +815,8 @@ function compileQuantileBrackets(requested) {
   const loIdx = new Int32Array(nReq);
   const hiIdx = new Int32Array(nReq);
   const weights = new Float64Array(nReq);
+  let qLo = 51;
+  let qHi = 51;
   for (let k = 0; k < nReq; k++) {
     const qTarget = requested[k];
     const exact = findExactQuantileIdx(qTarget);
@@ -822,18 +824,22 @@ function compileQuantileBrackets(requested) {
       loIdx[k] = exact;
       hiIdx[k] = exact;
       weights[k] = 0;
+      if (exact < qLo) qLo = exact;
+      if (exact > qHi) qHi = exact;
       continue;
     }
     if (qTarget <= QUANTILES_103[0]) {
       loIdx[k] = 0;
       hiIdx[k] = 0;
       weights[k] = 0;
+      qLo = 0;
       continue;
     }
     if (qTarget >= QUANTILES_103[Q_COUNT - 1]) {
       loIdx[k] = Q_COUNT - 1;
       hiIdx[k] = Q_COUNT - 1;
       weights[k] = 0;
+      qHi = Q_COUNT - 1;
       continue;
     }
     let lo = 0;
@@ -849,17 +855,40 @@ function compileQuantileBrackets(requested) {
       loIdx[k] = lo;
       hiIdx[k] = lo;
       weights[k] = 0;
+      if (lo < qLo) qLo = lo;
+      if (lo > qHi) qHi = lo;
     } else if (qTarget === qh) {
       loIdx[k] = hi;
       hiIdx[k] = hi;
       weights[k] = 0;
+      if (hi < qLo) qLo = hi;
+      if (hi > qHi) qHi = hi;
     } else {
       loIdx[k] = lo;
       hiIdx[k] = hi;
       weights[k] = (qTarget - ql) / (qh - ql);
+      if (lo < qLo) qLo = lo;
+      if (hi > qHi) qHi = hi;
     }
   }
-  return {nReq, loIdx, hiIdx, weights};
+  return {nReq, loIdx, hiIdx, weights, qLo, qHi};
+}
+
+function getQuantileBand(requested, isAccurate, hasAgg) {
+  if (hasAgg || requested === QUANTILES_103) return [0, Q_COUNT - 1];
+  let qLo, qHi;
+  if (requested === DEFAULT_QUANTILES) {
+    qLo = 11;
+    qHi = 91;
+  } else {
+    ({qLo, qHi} = compileQuantileBrackets(requested));
+  }
+  if (isAccurate) {
+    const sLo = Math.min(qLo, Q_COUNT - 1 - qHi, 51);
+    const sHi = Math.max(qHi, Q_COUNT - 1 - qLo, 51);
+    return [sLo, sHi];
+  }
+  return [qLo, qHi];
 }
 
 function extractRequestedQuantiles(raw103, nTargets, horizon, requested) {
@@ -1000,7 +1029,7 @@ function extractRequestedAgg(aggRaw, nTargets, requested) {
   return perTarget;
 }
 
-function applyPostProcessing(raw103, contextRows, nTargets, horizon, {floor, ceiling, clipNonnegative, snapIntegers}) {
+function applyPostProcessing(raw103, contextRows, nTargets, horizon, {floor, ceiling, clipNonnegative, snapIntegers, qLo = 0, qHi = Q_COUNT - 1}) {
   if (!clipNonnegative && !snapIntegers && !floor && !ceiling) return;
   for (let r = 0; r < nTargets; r++) {
     const rBase = r * Q_COUNT * horizon;
@@ -1023,13 +1052,13 @@ function applyPostProcessing(raw103, contextRows, nTargets, horizon, {floor, cei
       const lo = fl ? fl[t] : -Infinity;
       const hi = ce ? ce[t] : Infinity;
       let prev = -Infinity;
-      for (let q = 0; q < Q_COUNT; q++) {
+      for (let q = qLo; q <= qHi; q++) {
         let v = raw103[rBase + q * horizon + t];
         if (doClip && v < 0) v = 0;
         if (v < lo) v = lo;
         if (v > hi) v = hi;
         if (doSnap) v = Math.round(v);
-        if (q > 0 && v < prev) v = prev;
+        if (q > qLo && v < prev) v = prev;
         prev = v;
         raw103[rBase + q * horizon + t] = v;
       }
@@ -1230,11 +1259,14 @@ function buildRuntime({module, artifact, role}) {
     return engine;
   }
 
-  async function executeSinglePass(eng, passParams, env) {
+  async function executeSinglePass(eng, passParams, env, qLo = 0, qHi = Q_COUNT - 1) {
     const {contextRows, futureCov, nTargets, ctxLen, horizon, hasText, aggMask} = passParams;
     const nRows = contextRows.length;
     const hasAgg = aggMask !== null;
     writeFrontInputs(eng, passParams);
+    if (role === 'mini' && typeof eng.set_quantile_range === 'function') {
+      eng.set_quantile_range(qLo, qHi);
+    }
     if (!eng.run_forecast(nRows, nTargets, ctxLen, horizon, hasText ? 1 : 0, hasAgg ? 1 : 0)) {
       throw new Error('Chronos-3 front/inference execution failed');
     }
@@ -1292,17 +1324,23 @@ function buildRuntime({module, artifact, role}) {
       aggMask,
     };
 
+    const [qLo, qHi] = role === 'mini'
+      ? getQuantileBand(input.quantiles, mode === 'accurate' && !resolved.hasText && aggMask === null, aggMask !== null)
+      : [0, Q_COUNT - 1];
+
     if (mode !== 'accurate' || resolved.hasText || aggMask !== null) {
-      return executeSinglePass(eng, basePass, env);
+      const out = await executeSinglePass(eng, basePass, env, qLo, qHi);
+      return {...out, qLo, qHi};
     }
 
     if (role === 'mini' && typeof eng.run_forecast_accurate === 'function') {
       writeFrontInputs(eng, basePass);
+      if (typeof eng.set_quantile_range === 'function') eng.set_quantile_range(qLo, qHi);
       if (!eng.run_forecast_accurate(resolved.contextRows.length, nTargets, ctxLen, horizon)) {
         throw new Error('Chronos-3 accurate inference failed');
       }
       const raw103 = new Float32Array(eng.memory.buffer, eng.result_ptr(), nTargets * Q_COUNT * horizon);
-      return {raw103, aggRaw: null, handoffBytes: 0, backLinearBytes: 0, backMs: 0};
+      return {raw103, aggRaw: null, handoffBytes: 0, backLinearBytes: 0, backMs: 0, qLo, qHi};
     }
 
     // Accurate mode = Chronos-3 TTA (context_upsampling + symmetric_averaging)
@@ -1511,6 +1549,8 @@ function buildRuntime({module, artifact, role}) {
           ceiling: resolved.ceiling,
           clipNonnegative: input.clipNonnegative,
           snapIntegers: input.snapIntegers,
+          qLo: res.qLo ?? 0,
+          qHi: res.qHi ?? Q_COUNT - 1,
         });
 
         const perTarget = extractRequestedQuantiles(res.raw103, input.nTargets, input.horizon, input.quantiles);
