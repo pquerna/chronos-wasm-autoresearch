@@ -475,7 +475,15 @@ fn q12_tile_quads_add<const IN: usize, const OUT: usize, const QUADS: usize>(
                     let s3 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add((bt + 3) * IN + col_off));
                     acc[qb] = f32x4_add(
                         acc[qb],
-                        f32x4_mul(f32x4_convert_i32x4(hsum4_i32x4(s0, s1, s2, s3)), w_scale_v),
+                        f32x4_mul(
+                            hsum4_f32x4(
+                                f32x4_convert_i32x4(s0),
+                                f32x4_convert_i32x4(s1),
+                                f32x4_convert_i32x4(s2),
+                                f32x4_convert_i32x4(s3),
+                            ),
+                            w_scale_v,
+                        ),
                     );
                 }
             }
@@ -521,9 +529,10 @@ fn q12_tile_tail_add<const IN: usize, const OUT: usize>(
                 let col_off = g * 64;
                 for t in 0..rem {
                     let s = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(t * IN + col_off));
-                    let d = (i32x4_extract_lane::<0>(s) + i32x4_extract_lane::<1>(s))
-                        + (i32x4_extract_lane::<2>(s) + i32x4_extract_lane::<3>(s));
-                    acc[t] += (d as f32) * w_scale;
+                    let sf = f32x4_convert_i32x4(s);
+                    let d = (f32x4_extract_lane::<0>(sf) + f32x4_extract_lane::<1>(sf))
+                        + (f32x4_extract_lane::<2>(sf) + f32x4_extract_lane::<3>(sf));
+                    acc[t] += d * w_scale;
                 }
             }
         }

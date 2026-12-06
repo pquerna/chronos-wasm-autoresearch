@@ -31,7 +31,6 @@ export const QUANTILES_103 = Object.freeze([
 ]);
 
 export const DEFAULT_QUANTILES = Object.freeze([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]);
-const DEFAULT_EXACT_IDX = Int32Array.from([11, 21, 31, 41, 51, 61, 71, 81, 91]);
 const QUANTILE_INDEX_MAP = new Map(QUANTILES_103.map((v, i) => [v, i]));
 
 export const STATEMENT_TYPES = Object.freeze([
