@@ -1656,6 +1656,7 @@ impl RunMeta {
 
 // --- Encoder Layer Execution ---
 
+#[inline(never)]
 fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
     let n_rows = meta.n_rows;
     let total_tokens = meta.total_tokens;
@@ -2033,6 +2034,50 @@ fn run_front_stage(
     meta: &mut RunMeta,
     s: &mut Scratch,
 ) -> bool {
+    run_front_stage_inner(
+        w,
+        n_rows,
+        n_targets,
+        ctx_len,
+        horizon,
+        has_text,
+        has_agg,
+        ctx_buf,
+        fut_cov_buf,
+        text_embeds_buf,
+        text_counts,
+        row_tags,
+        scale_hints,
+        agg_mask_in,
+        meta,
+        s,
+        None,
+        false,
+    )
+}
+
+#[cfg(any(feature = "c3-mini", feature = "c3-small-front"))]
+#[inline(never)]
+fn run_front_stage_inner(
+    w: &[u8],
+    n_rows: usize,
+    n_targets: usize,
+    ctx_len: usize,
+    horizon: usize,
+    has_text: bool,
+    has_agg: bool,
+    ctx_buf: &[f32],
+    fut_cov_buf: &[f32],
+    text_embeds_buf: &[f32],
+    text_counts: &[u32; MAX_ROWS],
+    row_tags: &[i32; MAX_ROWS],
+    scale_hints: &[f32; MAX_ROWS],
+    agg_mask_in: &[u8; MAX_HORIZON],
+    meta: &mut RunMeta,
+    s: &mut Scratch,
+    mut frame_cache: Option<(&mut [[f32; FRAME_IN]; MAX_ROWS], bool)>,
+    is_upsampled: bool,
+) -> bool {
     if !(1..=MAX_ROWS).contains(&n_rows)
         || !(1..=MAX_TARGETS).contains(&n_targets)
         || n_targets > n_rows
@@ -2160,15 +2205,33 @@ fn run_front_stage(
             for lp in 0..ch {
                 let p = p_base + lp;
                 let mut any_obs = false;
-                for j in 0..PATCH {
-                    let t = p * PATCH + j;
-                    let off = lp * IN_WIDTH + j;
-                    patches[off] = (t as f32 - (c * PATCH) as f32) / TIME_ENC_SCALE;
-                    if t >= padding && row_ctx[t - padding].is_finite() {
-                        any_obs = true;
-                        let z = (row_ctx[t - padding] - loc) / scale;
-                        patches[off + PATCH] = if skip { z } else { z.asinh() };
-                        patches[off + 2 * PATCH] = 1.0;
+                if is_upsampled {
+                    let c_patch = (c * PATCH) as f32;
+                    for j in (0..PATCH).step_by(4) {
+                        let t = p * PATCH + j;
+                        let off = lp * IN_WIDTH + j;
+                        for k in 0..4 {
+                            patches[off + k] = ((t + k) as f32 - c_patch) / TIME_ENC_SCALE;
+                        }
+                        if t >= padding && row_ctx[t - padding].is_finite() {
+                            any_obs = true;
+                            let z = (row_ctx[t - padding] - loc) / scale;
+                            let az = if skip { z } else { z.asinh() };
+                            patches[off + PATCH..off + PATCH + 4].fill(az);
+                            patches[off + 2 * PATCH..off + 2 * PATCH + 4].fill(1.0);
+                        }
+                    }
+                } else {
+                    for j in 0..PATCH {
+                        let t = p * PATCH + j;
+                        let off = lp * IN_WIDTH + j;
+                        patches[off] = (t as f32 - (c * PATCH) as f32) / TIME_ENC_SCALE;
+                        if t >= padding && row_ctx[t - padding].is_finite() {
+                            any_obs = true;
+                            let z = (row_ctx[t - padding] - loc) / scale;
+                            patches[off + PATCH] = if skip { z } else { z.asinh() };
+                            patches[off + 2 * PATCH] = 1.0;
+                        }
                     }
                 }
                 meta.ctx_mask[r * c + p] = u8::from(any_obs);
@@ -2197,18 +2260,39 @@ fn run_front_stage(
             patches[..ch * IN_WIDTH].fill(0.0);
             for lp in 0..ch {
                 let p = f_base + lp;
-                for j in 0..PATCH {
-                    let step = p * PATCH + j;
-                    let off = lp * IN_WIDTH + j;
-                    patches[off] = (step as f32) / TIME_ENC_SCALE;
-                    let is_known = step < horizon && row_fut[step].is_finite();
-                    if r < n_targets && step < horizon {
-                        meta.fut_cov_mask[r * horizon + step] = u8::from(is_known);
+                if is_upsampled {
+                    for j in (0..PATCH).step_by(4) {
+                        let step = p * PATCH + j;
+                        let off = lp * IN_WIDTH + j;
+                        for k in 0..4 {
+                            patches[off + k] = ((step + k) as f32) / TIME_ENC_SCALE;
+                        }
+                        let is_known = step < horizon && row_fut[step].is_finite();
+                        if r < n_targets && step < horizon {
+                            let end = (step + 4).min(horizon);
+                            meta.fut_cov_mask[r * horizon + step..r * horizon + end].fill(u8::from(is_known));
+                        }
+                        if is_known {
+                            let z = (row_fut[step] - loc) / scale;
+                            let az = if skip { z } else { z.asinh() };
+                            patches[off + PATCH..off + PATCH + 4].fill(az);
+                            patches[off + 2 * PATCH..off + 2 * PATCH + 4].fill(1.0);
+                        }
                     }
-                    if is_known {
-                        let z = (row_fut[step] - loc) / scale;
-                        patches[off + PATCH] = if skip { z } else { z.asinh() };
-                        patches[off + 2 * PATCH] = 1.0;
+                } else {
+                    for j in 0..PATCH {
+                        let step = p * PATCH + j;
+                        let off = lp * IN_WIDTH + j;
+                        patches[off] = (step as f32) / TIME_ENC_SCALE;
+                        let is_known = step < horizon && row_fut[step].is_finite();
+                        if r < n_targets && step < horizon {
+                            meta.fut_cov_mask[r * horizon + step] = u8::from(is_known);
+                        }
+                        if is_known {
+                            let z = (row_fut[step] - loc) / scale;
+                            patches[off + PATCH] = if skip { z } else { z.asinh() };
+                            patches[off + 2 * PATCH] = 1.0;
+                        }
                     }
                 }
                 meta.attn_mask[r * total_tokens + num_text_tokens + c + 1 + p] = 1;
@@ -2287,7 +2371,20 @@ fn run_front_stage(
             row_st[frame_slot * D..(frame_slot + 1) * D].fill(0.0);
         } else {
             let mut f_in = [0.0f32; FRAME_IN];
-            compute_frame_features(row_ctx, loc, scale, &mut f_in, &mut s.sort_buf);
+            match &mut frame_cache {
+                Some((cache, true)) => {
+                    f_in = cache[r];
+                    f_in[0] = -f_in[0];
+                    f_in[1] = -f_in[1];
+                }
+                Some((cache, false)) => {
+                    compute_frame_features(row_ctx, loc, scale, &mut f_in, &mut s.sort_buf);
+                    cache[r] = f_in;
+                }
+                None => {
+                    compute_frame_features(row_ctx, loc, scale, &mut f_in, &mut s.sort_buf);
+                }
+            }
             fp16_mat_bias::<FRAME_IN, FF>(w, OFF_FRAME_HID_W, OFF_FRAME_HID_B, &f_in, 1, &mut s.ff_hid[..FF], false);
             silu_inplace(&mut s.ff_hid[..FF]);
             fp16_mat_bias::<FF, D>(w, OFF_FRAME_OUT_W, OFF_FRAME_OUT_B, &s.ff_hid[..FF], 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D], false);
@@ -2316,6 +2413,7 @@ fn run_front_stage(
 const AGG_KV_CAP: usize = (3 + MAX_OUT_PATCHES) * D;
 
 #[cfg(any(feature = "c3-mini", feature = "c3-small-back"))]
+#[inline(never)]
 fn run_back_stage(
     w: &[u8],
     meta: &RunMeta,
@@ -2856,6 +2954,7 @@ struct State {
     // Back outputs
     result: Vec<f32>,
     agg_result: Vec<f32>,
+    tta_pos_buf: Vec<f32>,
 }
 
 thread_local! {
@@ -2875,6 +2974,7 @@ thread_local! {
         handoff_len: 0,
         result: if HAS_BACK { vec![0.0; Q * MAX_TARGET_HORIZON] } else { Vec::new() },
         agg_result: if HAS_BACK { vec![0.0; MAX_TARGETS * 3 * Q] } else { Vec::new() },
+        tta_pos_buf: if VARIANT_ID == 1 { vec![0.0; Q * MAX_TARGET_HORIZON] } else { Vec::new() },
     });
 }
 
@@ -3030,6 +3130,311 @@ pub extern "C" fn run_forecast(
             s.handoff_len = serialize_handoff(&s.meta, &s.scratch.state, &mut s.handoff);
             return i32::from(s.handoff_len > 0);
         }
+    })
+}
+
+#[cfg(feature = "c3-mini")]
+fn repeat_interleave4(src: &[f32], dst: &mut [f32]) {
+    unsafe {
+        let dp = dst.as_mut_ptr();
+        for (i, &v) in src.iter().enumerate() {
+            v128_store(dp.add(i * 4).cast(), f32x4_splat(v));
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn negate_inplace_simd(x: &mut [f32]) {
+    let n = x.len();
+    let mut i = 0;
+    unsafe {
+        let xp = x.as_mut_ptr();
+        while i + 4 <= n {
+            let v = v128_load(xp.add(i).cast());
+            v128_store(xp.add(i).cast(), f32x4_neg(v));
+            i += 4;
+        }
+    }
+    while i < n {
+        x[i] = -x[i];
+        i += 1;
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn downsample4_rows(src: &[f32], dst: &mut [f32], rows: usize, horizon: usize) {
+    let pass_h = horizon * 4;
+    let quarter = f32x4_splat(0.25);
+    for r in 0..rows {
+        let sp = unsafe { src.as_ptr().add(r * pass_h) };
+        let dp = unsafe { dst.as_mut_ptr().add(r * horizon) };
+        let mut t = 0;
+        unsafe {
+            while t + 4 <= horizon {
+                let s = sp.add(t * 4);
+                let v0 = v128_load(s.cast());
+                let v1 = v128_load(s.add(4).cast());
+                let v2 = v128_load(s.add(8).cast());
+                let v3 = v128_load(s.add(12).cast());
+                let sums = hsum4_f32x4(v0, v1, v2, v3);
+                v128_store(dp.add(t).cast(), f32x4_mul(sums, quarter));
+                t += 4;
+            }
+            while t < horizon {
+                let s = t * 4;
+                *dp.add(t) = 0.25 * (*sp.add(s) + *sp.add(s + 1) + *sp.add(s + 2) + *sp.add(s + 3));
+                t += 1;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn downsample4_inplace(buf: &mut [f32], rows: usize, horizon: usize) {
+    let pass_h = horizon * 4;
+    let quarter = f32x4_splat(0.25);
+    let bp = buf.as_mut_ptr();
+    for r in 0..rows {
+        unsafe {
+            let sp = bp.add(r * pass_h);
+            let dp = bp.add(r * horizon);
+            let mut t = 0;
+            while t + 4 <= horizon {
+                let s = sp.add(t * 4);
+                let v0 = v128_load(s.cast());
+                let v1 = v128_load(s.add(4).cast());
+                let v2 = v128_load(s.add(8).cast());
+                let v3 = v128_load(s.add(12).cast());
+                let sums = hsum4_f32x4(v0, v1, v2, v3);
+                v128_store(dp.add(t).cast(), f32x4_mul(sums, quarter));
+                t += 4;
+            }
+            while t < horizon {
+                let s = t * 4;
+                *dp.add(t) = 0.25 * (*sp.add(s) + *sp.add(s + 1) + *sp.add(s + 2) + *sp.add(s + 3));
+                t += 1;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn mirror_avg_target(
+    pos: &[f32],
+    neg: &[f32],
+    dst: &mut [f32],
+    horizon: usize,
+    do_upsample: bool,
+) {
+    let pass_h = if do_upsample { horizon * 4 } else { horizon };
+    let half = f32x4_splat(0.5);
+    let eighth = f32x4_splat(0.125);
+    for q in 0..Q {
+        let mq = Q - 1 - q;
+        unsafe {
+            let pp = pos.as_ptr().add(q * pass_h);
+            let np = neg.as_ptr().add(mq * pass_h);
+            let dp = dst.as_mut_ptr().add(q * horizon);
+            let mut t = 0;
+            if do_upsample {
+                while t + 4 <= horizon {
+                    let s = t * 4;
+                    let d0 = f32x4_sub(v128_load(pp.add(s).cast()), v128_load(np.add(s).cast()));
+                    let d1 = f32x4_sub(v128_load(pp.add(s + 4).cast()), v128_load(np.add(s + 4).cast()));
+                    let d2 = f32x4_sub(v128_load(pp.add(s + 8).cast()), v128_load(np.add(s + 8).cast()));
+                    let d3 = f32x4_sub(v128_load(pp.add(s + 12).cast()), v128_load(np.add(s + 12).cast()));
+                    let sums = hsum4_f32x4(d0, d1, d2, d3);
+                    v128_store(dp.add(t).cast(), f32x4_mul(sums, eighth));
+                    t += 4;
+                }
+                while t < horizon {
+                    let s = t * 4;
+                    let sum = (*pp.add(s) - *np.add(s))
+                        + (*pp.add(s + 1) - *np.add(s + 1))
+                        + (*pp.add(s + 2) - *np.add(s + 2))
+                        + (*pp.add(s + 3) - *np.add(s + 3));
+                    *dp.add(t) = 0.125 * sum;
+                    t += 1;
+                }
+            } else {
+                while t + 4 <= horizon {
+                    let pv = v128_load(pp.add(t).cast());
+                    let nv = v128_load(np.add(t).cast());
+                    v128_store(dp.add(t).cast(), f32x4_mul(f32x4_sub(pv, nv), half));
+                    t += 4;
+                }
+                while t < horizon {
+                    *dp.add(t) = 0.5 * (*pp.add(t) - *np.add(t));
+                    t += 1;
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn run_forecast_accurate(
+    n_rows: usize,
+    n_targets: usize,
+    ctx_len: usize,
+    horizon: usize,
+) -> i32 {
+    #[cfg(not(feature = "c3-mini"))]
+    {
+        let _ = (n_rows, n_targets, ctx_len, horizon);
+        return 0;
+    }
+    #[cfg(feature = "c3-mini")]
+    STATE.with_borrow_mut(|st| {
+        if !st.ready {
+            return 0;
+        }
+        if !(1..=MAX_ROWS).contains(&n_rows)
+            || !(1..=MAX_TARGETS).contains(&n_targets)
+            || n_targets > n_rows
+            || !(1..=MAX_CONTEXT).contains(&ctx_len)
+            || !(1..=MAX_HORIZON).contains(&horizon)
+            || n_targets * horizon > MAX_TARGET_HORIZON
+        {
+            return 0;
+        }
+        let s = &mut *st;
+
+        let mut floored = [false; MAX_TARGETS];
+        for r in 0..n_targets {
+            let row = &s.context[r * ctx_len..(r + 1) * ctx_len];
+            let mut mn = f32::INFINITY;
+            for &v in row {
+                if v.is_finite() && v < mn {
+                    mn = v;
+                }
+            }
+            floored[r] = mn == 0.0;
+        }
+
+        let mut max_len = 0usize;
+        for r in 0..n_rows {
+            let row = &s.context[r * ctx_len..(r + 1) * ctx_len];
+            if let Some(first_obs) = row.iter().position(|v| v.is_finite()) {
+                let len = ctx_len - first_obs;
+                if len > max_len {
+                    max_len = len;
+                }
+            }
+        }
+
+        let keep = ctx_len.min(1024);
+        let up_ctx = keep * 4;
+        let up_hor = horizon * 4;
+        let up_tokens = 4 + up_ctx.div_ceil(PATCH) + up_hor.div_ceil(PATCH);
+        let do_upsample = (up_hor <= MAX_HORIZON)
+            && (n_targets * up_hor <= MAX_TARGET_HORIZON)
+            && (max_len > 0 && max_len <= 1024)
+            && (up_tokens <= MAX_TOKENS)
+            && (n_rows * up_tokens <= MAX_ROW_TOKENS)
+            && (n_rows * up_ctx <= s.context.len())
+            && (n_rows * up_hor <= s.future_cov.len());
+
+        let (pass_ctx_len, pass_horizon) = if do_upsample {
+            let src_start = ctx_len - keep;
+            for r in 0..n_rows {
+                let src = &s.context[r * ctx_len + src_start..(r + 1) * ctx_len];
+                s.scratch.k[r * keep..(r + 1) * keep].copy_from_slice(src);
+                let fut_src = &s.future_cov[r * horizon..(r + 1) * horizon];
+                s.scratch.v[r * horizon..(r + 1) * horizon].copy_from_slice(fut_src);
+            }
+            repeat_interleave4(&s.scratch.k[..n_rows * keep], &mut s.context[..n_rows * up_ctx]);
+            repeat_interleave4(&s.scratch.v[..n_rows * horizon], &mut s.future_cov[..n_rows * up_hor]);
+            (up_ctx, up_hor)
+        } else {
+            (ctx_len, horizon)
+        };
+
+        let mut frame_cache = [[0.0f32; FRAME_IN]; MAX_ROWS];
+        let ok_pos = run_front_stage_inner(
+            &s.weights,
+            n_rows,
+            n_targets,
+            pass_ctx_len,
+            pass_horizon,
+            false,
+            false,
+            &s.context,
+            &s.future_cov,
+            &s.text_embeds,
+            &s.text_counts,
+            &s.row_tags,
+            &s.scale_hints,
+            &s.agg_mask,
+            &mut s.meta,
+            &mut s.scratch,
+            Some((&mut frame_cache, false)),
+            do_upsample,
+        );
+        if !ok_pos {
+            return 0;
+        }
+        run_encoder_layers(&s.weights, &s.meta, &mut s.scratch);
+        run_back_stage(&s.weights, &s.meta, &mut s.scratch, &mut s.result, &mut s.agg_result);
+
+        let all_floored = floored[..n_targets].iter().all(|&f| f);
+        let n_out_final = n_targets * Q * horizon;
+        if all_floored {
+            if do_upsample {
+                downsample4_inplace(&mut s.result, n_targets * Q, horizon);
+            }
+            return i32::from(s.result[..n_out_final].iter().all(|v| v.is_finite()));
+        }
+
+        let n_out_pass = n_targets * Q * pass_horizon;
+        s.tta_pos_buf[..n_out_pass].copy_from_slice(&s.result[..n_out_pass]);
+        negate_inplace_simd(&mut s.context[..n_rows * pass_ctx_len]);
+        negate_inplace_simd(&mut s.future_cov[..n_rows * pass_horizon]);
+
+        let ok_neg = run_front_stage_inner(
+            &s.weights,
+            n_rows,
+            n_targets,
+            pass_ctx_len,
+            pass_horizon,
+            false,
+            false,
+            &s.context,
+            &s.future_cov,
+            &s.text_embeds,
+            &s.text_counts,
+            &s.row_tags,
+            &s.scale_hints,
+            &s.agg_mask,
+            &mut s.meta,
+            &mut s.scratch,
+            Some((&mut frame_cache, true)),
+            do_upsample,
+        );
+        if !ok_neg {
+            return 0;
+        }
+        run_encoder_layers(&s.weights, &s.meta, &mut s.scratch);
+        run_back_stage(&s.weights, &s.meta, &mut s.scratch, &mut s.result, &mut s.agg_result);
+
+        let pass_stride = Q * pass_horizon;
+        let dst_stride = Q * horizon;
+        for r in 0..n_targets {
+            let p_slice = &s.tta_pos_buf[r * pass_stride..(r + 1) * pass_stride];
+            let d_slice = &mut s.scratch.v[r * dst_stride..(r + 1) * dst_stride];
+            if floored[r] {
+                if do_upsample {
+                    downsample4_rows(p_slice, d_slice, Q, horizon);
+                } else {
+                    d_slice.copy_from_slice(p_slice);
+                }
+            } else {
+                let n_slice = &s.result[r * pass_stride..(r + 1) * pass_stride];
+                mirror_avg_target(p_slice, n_slice, d_slice, horizon, do_upsample);
+            }
+        }
+        s.result[..n_out_final].copy_from_slice(&s.scratch.v[..n_out_final]);
+        i32::from(s.result[..n_out_final].iter().all(|v| v.is_finite()))
     })
 }
 

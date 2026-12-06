@@ -1287,6 +1287,15 @@ function buildRuntime({module, artifact, role}) {
       return executeSinglePass(eng, basePass, env);
     }
 
+    if (role === 'mini' && typeof eng.run_forecast_accurate === 'function') {
+      writeFrontInputs(eng, basePass);
+      if (!eng.run_forecast_accurate(resolved.contextRows.length, nTargets, ctxLen, horizon)) {
+        throw new Error('Chronos-3 accurate inference failed');
+      }
+      const raw103 = new Float32Array(eng.memory.buffer, eng.result_ptr(), nTargets * Q_COUNT * horizon).slice();
+      return {raw103, aggRaw: null, handoffBytes: 0, backLinearBytes: 0, backMs: 0};
+    }
+
     // Accurate mode = Chronos-3 TTA (context_upsampling + symmetric_averaging)
     const doUpsample = canUpsample(resolved.contextRows, horizon, nTargets, resolved.hasText, aggMask !== null);
     let passCtx = resolved.contextRows;

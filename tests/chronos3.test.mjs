@@ -110,6 +110,7 @@ test('All three Chronos-3 WASM binaries enforce expected weight sizes and ABI gu
     assert.equal(e.reserve_weights(16), 0, file);
     assert.equal(e.finish_weights(), 0, file);
     assert.equal(e.run_forecast(1, 1, 16, 4, 0, 0), 0, file);
+    assert.equal(e.run_forecast_accurate(1, 1, 16, 4), 0, file);
     assert.equal(e.run_back(64), 0, file);
   }
 });
@@ -238,6 +239,29 @@ test('Chronos-3 mini (1-Worker) and small (2-Worker Service Binding) run all mod
   const jMiniMv = await rMiniMv.json();
   assert.equal(jMiniMv.values.length, 24);
   assert.equal(jMiniMv.values[0].length, 9);
+
+  // 2b. Non-upsampled accurate (ctxLen=1025 > 1024) + mixed floored/non-floored multitarget accurate
+  const h1025 = Array.from({length: 1025}, (_, i) => 20 + 5 * Math.sin(i / 10));
+  const rAccNoUp = await post(miniWorker, miniEnv, {history: h1025, horizon: 16, mode: 'accurate'});
+  assert.equal(rAccNoUp.status, 200);
+  const jAccNoUp = await rAccNoUp.json();
+  assert.equal(jAccNoUp.values.length, 16);
+  assert.ok(jAccNoUp.values.every(row => row.every(Number.isFinite)));
+
+  const rAccMixed = await post(miniWorker, miniEnv, {
+    series: [
+      Array.from({length: 64}, (_, i) => Math.max(0, Math.round(4 + 4 * Math.sin(i / 4)))),
+      Array.from({length: 64}, (_, i) => -5 + 3 * Math.cos(i / 4)),
+    ],
+    targets: 2,
+    horizon: 16,
+    mode: 'accurate',
+  });
+  assert.equal(rAccMixed.status, 200);
+  const jAccMixed = await rAccMixed.json();
+  assert.equal(jAccMixed.values.length, 2);
+  assert.equal(jAccMixed.values[0].length, 16);
+  assert.ok(jAccMixed.values.every(t => t.every(row => row.every(Number.isFinite))));
 
   // 3. Natural-language statement steering with Workers AI + bounds + 2-Worker Service Binding
   const rSmallSteer = await post(frontWorker, frontEnv, {
