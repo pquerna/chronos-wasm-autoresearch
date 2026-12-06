@@ -1311,6 +1311,55 @@ fn sdpa_heads_hm(
 
 // --- FrameToken 11 features (exact match to text_layers.py) ---
 
+#[inline(always)]
+fn slice_min(s: &[f32]) -> f32 {
+    let mut m = s[0];
+    for &v in &s[1..] {
+        if v < m {
+            m = v;
+        }
+    }
+    m
+}
+
+fn select_nth_f32(arr: &mut [f32], k: usize) {
+    let mut lo = 0usize;
+    let mut hi = arr.len() - 1;
+    while hi - lo >= 16 {
+        let mid = lo + ((hi - lo) >> 1);
+        if arr[mid] < arr[lo] { arr.swap(lo, mid); }
+        if arr[hi] < arr[lo] { arr.swap(lo, hi); }
+        if arr[hi] < arr[mid] { arr.swap(mid, hi); }
+        let pivot = arr[mid];
+        let mut i = lo;
+        let mut j = hi;
+        loop {
+            while arr[i] < pivot { i += 1; }
+            while arr[j] > pivot { j -= 1; }
+            if i >= j {
+                break;
+            }
+            arr.swap(i, j);
+            i += 1;
+            j -= 1;
+        }
+        if k <= j {
+            hi = j;
+        } else {
+            lo = j + 1;
+        }
+    }
+    for i in (lo + 1)..=hi {
+        let x = arr[i];
+        let mut j = i;
+        while j > lo && arr[j - 1] > x {
+            arr[j] = arr[j - 1];
+            j -= 1;
+        }
+        arr[j] = x;
+    }
+}
+
 fn compute_frame_features(ctx: &[f32], loc: f32, raw_scale: f32, out: &mut [f32; FRAME_IN], sort_buf: &mut [f32]) {
     let degenerate = if raw_scale < 1e-3 { 1.0f32 } else { 0.0 };
     let scale = raw_scale.max(1e-3);
@@ -1345,15 +1394,35 @@ fn compute_frame_features(ctx: &[f32], loc: f32, raw_scale: f32, out: &mut [f32;
                 vsum += d * d;
             }
             let std = (vsum / (cnt as f64)).sqrt() as f32;
-            sort_buf[..cnt].sort_unstable_by(|a, b| a.total_cmp(b));
             let last = (cnt - 1) as f32;
-            let q = |p: f32| -> f32 {
-                let pos = p * last;
-                let lo = pos.floor() as usize;
-                let hi = (lo + 1).min(cnt - 1);
-                sort_buf[lo] + (sort_buf[hi] - sort_buf[lo]) * (pos - lo as f32)
+            let pos75 = 0.75f32 * last;
+            let lo75 = pos75.floor() as usize;
+            let hi75 = (lo75 + 1).min(cnt - 1);
+            select_nth_f32(&mut sort_buf[..cnt], lo75);
+            let v_lo75 = sort_buf[lo75];
+            let q75 = if hi75 > lo75 && pos75 != (lo75 as f32) {
+                let v_hi75 = slice_min(&sort_buf[lo75 + 1..cnt]);
+                v_lo75 + (v_hi75 - v_lo75) * (pos75 - lo75 as f32)
+            } else {
+                v_lo75
             };
-            (std, q(0.75) - q(0.25))
+            let q25 = if cnt == 2 {
+                let v_hi25 = slice_min(&sort_buf[1..2]);
+                v_lo75 + (v_hi25 - v_lo75) * 0.25f32
+            } else {
+                let pos25 = 0.25f32 * last;
+                let lo25 = pos25.floor() as usize;
+                let hi25 = lo25 + 1;
+                select_nth_f32(&mut sort_buf[..lo75], lo25);
+                let v_lo25 = sort_buf[lo25];
+                if pos25 == (lo25 as f32) {
+                    v_lo25
+                } else {
+                    let v_hi25 = if hi25 == lo75 { v_lo75 } else { slice_min(&sort_buf[lo25 + 1..lo75]) };
+                    v_lo25 + (v_hi25 - v_lo25) * (pos25 - lo25 as f32)
+                }
+            };
+            (std, q75 - q25)
         } else {
             (0.0f32, 0.0f32)
         };
