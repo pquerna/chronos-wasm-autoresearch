@@ -964,10 +964,29 @@ fn make_pair_speeds() -> [f32; HEAD_DIM / 2] {
     s
 }
 
-/// Apply Chronos-3 TimeRoPE in-place to one head (64 floats) at signed position `pos`.
-/// Only EVEN dim pairs (p = 0, 2, 4, ..., 30) are rotated; odd pairs are untouched!
+/// Apply precomputed (cos, sin) [HEAD_DIM/2] rotation to one head (64 floats) via 8 shuffle-free v128 ops.
 #[inline(always)]
-fn apply_time_rope_head(head: &mut [f32], pos: i32, speeds: &[f32; HEAD_DIM / 2]) {
+fn apply_rope_vecs(head: &mut [f32], cos_h: &[f32], sin_h: &[f32]) {
+    let half = HEAD_DIM / 2;
+    debug_assert!(head.len() >= HEAD_DIM && cos_h.len() >= half && sin_h.len() >= half);
+    unsafe {
+        let hp = head.as_mut_ptr();
+        let cp = cos_h.as_ptr();
+        let sp = sin_h.as_ptr();
+        for j in (0..half).step_by(4) {
+            let x1 = v128_load(hp.add(j).cast());
+            let x2 = v128_load(hp.add(j + half).cast());
+            let c = v128_load(cp.add(j).cast());
+            let s = v128_load(sp.add(j).cast());
+            v128_store(hp.add(j).cast(), f32x4_sub(f32x4_mul(x1, c), f32x4_mul(x2, s)));
+            v128_store(hp.add(j + half).cast(), f32x4_add(f32x4_mul(x2, c), f32x4_mul(x1, s)));
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_time_rope_head_fallback(head: &mut [f32], pos: i32, speeds: &[f32; HEAD_DIM / 2]) {
     let half = HEAD_DIM / 2;
     let pf = pos as f32;
     for p in (0..half).step_by(2) {
@@ -979,18 +998,55 @@ fn apply_time_rope_head(head: &mut [f32], pos: i32, speeds: &[f32; HEAD_DIM / 2]
     }
 }
 
-/// Apply precomputed SeriesPhase (cos, sin) to one head (64 floats). Only ODD pairs rotate.
+/// Apply Chronos-3 TimeRoPE in-place across all `HEADS` of a `[D]` token vector at signed position `pos`.
+#[inline(always)]
+fn apply_time_rope_token(
+    tok: &mut [f32],
+    pos: i32,
+    rope_cos: &[f32],
+    rope_sin: &[f32],
+    speeds: &[f32; HEAD_DIM / 2],
+) {
+    let half = HEAD_DIM / 2;
+    let idx = pos + 1;
+    if idx >= 0 && (idx as usize) <= MAX_TOKENS {
+        let off = (idx as usize) * half;
+        let cos_h = &rope_cos[off..off + half];
+        let sin_h = &rope_sin[off..off + half];
+        for h in 0..HEADS {
+            apply_rope_vecs(&mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], cos_h, sin_h);
+        }
+    } else {
+        for h in 0..HEADS {
+            apply_time_rope_head_fallback(&mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], pos, speeds);
+        }
+    }
+}
+
+/// Apply Chronos-3 TimeRoPE in-place to one head (64 floats) at signed position `pos`.
+/// Only EVEN dim pairs (p = 0, 2, 4, ..., 30) are rotated; odd pairs hold (1.0, 0.0) in the table.
+#[inline(always)]
+fn apply_time_rope_head(
+    head: &mut [f32],
+    pos: i32,
+    rope_cos: &[f32],
+    rope_sin: &[f32],
+    speeds: &[f32; HEAD_DIM / 2],
+) {
+    let half = HEAD_DIM / 2;
+    let idx = pos + 1;
+    if idx >= 0 && (idx as usize) <= MAX_TOKENS {
+        let off = (idx as usize) * half;
+        apply_rope_vecs(head, &rope_cos[off..off + half], &rope_sin[off..off + half]);
+    } else {
+        apply_time_rope_head_fallback(head, pos, speeds);
+    }
+}
+
+/// Apply precomputed SeriesPhase (cos, sin) to one head (64 floats). Only ODD pairs rotate; even lanes hold (1.0, 0.0).
 #[inline(always)]
 fn apply_series_phase_head(head: &mut [f32], cos_h: &[f32], sin_h: &[f32]) {
-    let half = HEAD_DIM / 2;
-    for p in (1..half).step_by(2) {
-        let c = cos_h[p];
-        let s = sin_h[p];
-        let x1 = head[p];
-        let x2 = head[p + half];
-        head[p] = x1 * c - x2 * s;
-        head[p + half] = x2 * c + x1 * s;
-    }
+    apply_rope_vecs(head, cos_h, sin_h);
 }
 
 /// Compute SeriesPhase angles [n_rows, HEADS, 32] (cos & sin) from `source` [n_rows, total_tokens, D].
@@ -1196,11 +1252,28 @@ struct Scratch {
     phase_sin: [f32; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
     qt: QuantTile,
     speeds: [f32; HEAD_DIM / 2],
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
     sort_buf: Vec<f32>,
 }
 
 impl Scratch {
     fn new() -> Self {
+        let speeds = make_pair_speeds();
+        let half = HEAD_DIM / 2;
+        let n_pos = MAX_TOKENS + 1;
+        let mut rope_cos = vec![1.0f32; n_pos * half];
+        let mut rope_sin = vec![0.0f32; n_pos * half];
+        for idx in 0..n_pos {
+            let pos = (idx as i32) - 1;
+            let pf = pos as f32;
+            let off = idx * half;
+            for p in (0..half).step_by(2) {
+                let (sn, cs) = (pf * speeds[p]).sin_cos();
+                rope_cos[off + p] = cs;
+                rope_sin[off + p] = sn;
+            }
+        }
         Self {
             state: vec![0.0; MAX_ROW_TOKENS * D],
             prev_state: Vec::new(),
@@ -1215,7 +1288,9 @@ impl Scratch {
             phase_cos: [1.0; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
             phase_sin: [0.0; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
             qt: QuantTile::new(),
-            speeds: make_pair_speeds(),
+            speeds,
+            rope_cos,
+            rope_sin,
             sort_buf: if HAS_FRONT { vec![0.0; MAX_CONTEXT] } else { Vec::new() },
         }
     }
@@ -1313,12 +1388,11 @@ fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
                 q8_mat_prepared::<D, D>(w, loff + L_TIME_K, &s.qt, chunk, &mut s.k[t * D..(t + chunk) * D]);
                 q8_mat_prepared::<D, D>(w, loff + L_TIME_V, &s.qt, chunk, &mut s.v[t * D..(t + chunk) * D]);
                 for ki in t..(t + chunk) {
-                    let pos = meta.pos_ids[ki];
+                    let tok = &mut s.k[ki * D..(ki + 1) * D];
                     for h in 0..HEADS {
-                        let head = &mut s.k[ki * D + h * HEAD_DIM..ki * D + (h + 1) * HEAD_DIM];
-                        rms_norm_inplace_head(w, loff + L_TIME_KNORM, head, 1.0);
-                        apply_time_rope_head(head, pos, &s.speeds);
+                        rms_norm_inplace_head(w, loff + L_TIME_KNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
                     }
+                    apply_time_rope_token(tok, meta.pos_ids[ki], &s.rope_cos, &s.rope_sin, &s.speeds);
                 }
                 t += chunk;
             }
@@ -1338,13 +1412,12 @@ fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
                 s.qt.prepare::<D>(&s.norm[..ch * D], ch);
                 q8_mat_prepared::<D, D>(w, loff + L_TIME_Q, &s.qt, ch, &mut s.q[..ch * D]);
                 for qi in 0..ch {
-                    let pos = meta.pos_ids[src_tok + qi];
+                    let tok = &mut s.q[qi * D..(qi + 1) * D];
                     for h in 0..HEADS {
                         let gain = read_f32_le(w, loff + L_TIME_LOGN + h * 4);
-                        let head = &mut s.q[qi * D + h * HEAD_DIM..qi * D + (h + 1) * HEAD_DIM];
-                        rms_norm_inplace_head(w, loff + L_TIME_QNORM, head, logn_base * gain);
-                        apply_time_rope_head(head, pos, &s.speeds);
+                        rms_norm_inplace_head(w, loff + L_TIME_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], logn_base * gain);
                     }
+                    apply_time_rope_token(tok, meta.pos_ids[src_tok + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
                 }
                 sdpa_heads(
                     &s.q[..ch * D],
@@ -2035,12 +2108,11 @@ fn run_aggregation_head(
             agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_K, &s.qt, ch, &mut s.k[t * D..(t + ch) * D]);
             agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_V, &s.qt, ch, &mut s.v[t * D..(t + ch) * D]);
             for ti in t..(t + ch) {
-                let pos = pos_ids[ti];
+                let tok = &mut s.k[ti * D..(ti + 1) * D];
                 for h in 0..HEADS {
-                    let kh = &mut s.k[ti * D + h * HEAD_DIM..ti * D + (h + 1) * HEAD_DIM];
-                    rms_norm_inplace_head(w, aoff + A_ATTN_KNORM, kh, 1.0);
-                    apply_time_rope_head(kh, pos, &s.speeds);
+                    rms_norm_inplace_head(w, aoff + A_ATTN_KNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
                 }
+                apply_time_rope_token(tok, pos_ids[ti], &s.rope_cos, &s.rope_sin, &s.speeds);
             }
             t += ch;
         }
@@ -2051,12 +2123,11 @@ fn run_aggregation_head(
             s.qt.prepare::<D>(&s.norm[..ch * D], ch);
             agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_Q, &s.qt, ch, &mut s.q[..ch * D]);
             for qi in 0..ch {
-                let pos = pos_ids[qi_base + qi];
+                let tok = &mut s.q[qi * D..(qi + 1) * D];
                 for h in 0..HEADS {
-                    let qh = &mut s.q[qi * D + h * HEAD_DIM..qi * D + (h + 1) * HEAD_DIM];
-                    rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, qh, 1.0);
-                    apply_time_rope_head(qh, pos, &s.speeds);
+                    rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
                 }
+                apply_time_rope_token(tok, pos_ids[qi_base + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
             }
             sdpa_heads(&s.q[..ch * D], &s.k[..seq_len * D], &s.v[..seq_len * D], ch, seq_len, &keep[..seq_len], &mut s.norm[..ch * D], &mut s.scores);
             s.qt.prepare::<D>(&s.norm[..ch * D], ch);
