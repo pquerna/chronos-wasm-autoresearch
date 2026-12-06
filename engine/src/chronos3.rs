@@ -1161,7 +1161,7 @@ unsafe fn dot4_head64(
 
 /// Zero-spill softmax + V accumulation for one query against n_active compact keys.
 /// Splits 64-float head into two 32-float halves (8 XMM accumulators each -> zero register spills).
-#[inline(always)]
+#[inline(never)]
 fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: *const f32, dst: *mut f32) {
     let vmax = f32x4_splat(max_s);
     let mut sum_v = f32x4_splat(0.0);
