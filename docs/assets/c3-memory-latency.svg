@@ -1,144 +1,140 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="980" height="578" viewBox="0 0 980 578" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="586" viewBox="0 0 980 586" role="img">
 
   <style>
-    .title { font: 700 16.5px system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif; fill: #0f172a; }
-    .sub { font: 400 11px system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif; fill: #475569; }
-    .section { font: 700 12px system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif; fill: #1e293b; }
-    .label { font: 600 10.5px system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif; fill: #1e293b; }
-    .label-muted { font: 400 9.5px system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif; fill: #64748b; }
+    .title { font: 700 16.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .sub { font: 400 10.6px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #475569; }
+    .section { font: 700 12px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1e293b; }
+    .label { font: 600 10.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1e293b; }
+    .label-muted { font: 400 9.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #64748b; }
     .val { font: 700 10.5px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f172a; }
     .val-white { font: 700 10px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; }
     .val-green { font: 700 10px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #047857; }
     .val-red { font: 700 10px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #b91c1c; }
     .val-blue { font: 700 10px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1d4ed8; }
     .axis { font: 500 9.5px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #64748b; }
-    .badge { font: 700 9.5px system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif; fill: #065f46; }
-    .badge-blue { font: 700 9.5px system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif; fill: #1e40af; }
-    .badge-warn { font: 700 9.8px system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif; fill: #b91c1c; }
-    .note { font: 400 9.8px system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif; fill: #64748b; }
-    .box-title { font: 700 11.5px system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .badge { font: 700 9.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #065f46; }
+    .badge-blue { font: 700 9.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1e40af; }
+    .badge-warn { font: 700 9.8px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #b91c1c; }
+    .note { font: 400 9.8px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #64748b; }
+    .box-title { font: 700 11.5px 'DejaVu Sans', 'Liberation Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #0f172a; }
     .box-sub { font: 500 9.6px 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #475569; }
   </style>
 
-  <rect x="0.5" y="0.5" width="979" height="577" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
-  <text x="28" y="34" class="title">Memory Footprint &amp; Speed: Chronos-3 vs Chronos-2 Inside Cloudflare Workers</text>
-  <text x="28" y="54" class="sub">Peak WASM linear memory at max window (8,192 / 1,024 + AggHead) and paired warm latency (local workerd &amp; live Edge).</text>
-  <text x="28" y="84" class="section">1. Peak Memory per Isolate vs 128 MiB Cloudflare Workers Wall (8,192 ctx / 1,024 horizon)</text>
-  <rect x="246" y="112" width="510.0" height="178" fill="#f8fafc"/>
-  <rect x="756.0" y="112" width="174.0" height="178" fill="#fef2f2"/>
-  <line x1="246.0" y1="112" x2="246.0" y2="290" stroke="#e2e8f0"/>
-  <text x="246.0" y="305" text-anchor="middle" class="axis">0 MB</text>
-  <line x1="367.6" y1="112" x2="367.6" y2="290" stroke="#e2e8f0"/>
-  <text x="367.6" y="305" text-anchor="middle" class="axis">32 MB</text>
-  <line x1="489.2" y1="112" x2="489.2" y2="290" stroke="#e2e8f0"/>
-  <text x="489.2" y="305" text-anchor="middle" class="axis">64 MB</text>
-  <line x1="610.8" y1="112" x2="610.8" y2="290" stroke="#e2e8f0"/>
-  <text x="610.8" y="305" text-anchor="middle" class="axis">96 MB</text>
-  <line x1="732.4" y1="112" x2="732.4" y2="290" stroke="#e2e8f0"/>
-  <text x="732.4" y="305" text-anchor="middle" class="axis">128 MB</text>
-  <line x1="854.0" y1="112" x2="854.0" y2="290" stroke="#e2e8f0"/>
-  <text x="854.0" y="305" text-anchor="middle" class="axis">160 MB</text>
-  <line x1="756.0" y1="108" x2="756.0" y2="290" stroke="#dc2626" stroke-width="2" stroke-dasharray="5,4"/>
-  <text x="762.0" y="104" text-anchor="start" class="badge-warn">128 MiB Wall (134.2 MB)</text>
-  <text x="234" y="135" text-anchor="end" class="label">Chronos-3 Mini (1-Worker)</text>
-  <text x="234" y="148" text-anchor="end" class="label-muted">46M · 55.8 MB weights</text>
-  <rect x="246" y="122" width="211.9" height="28" rx="4" fill="#2563eb"/>
-  <rect x="457.9" y="122" width="29.2" height="28" rx="2" fill="#60a5fa"/>
-  <text x="254" y="140" class="val-white">55.8 MB</text>
-  <rect x="493.1" y="126" width="176" height="20" rx="3" fill="#ffffff" opacity="0.9"/>
-  <text x="497.1" y="140" class="val-green">63.4 MB (70.8 MB free)</text>
-  <text x="234" y="177" text-anchor="end" class="label">Chronos-3 Small · Front</text>
-  <text x="234" y="190" text-anchor="end" class="label-muted">156M shard A · 84.9 MB</text>
-  <rect x="246" y="164" width="322.8" height="28" rx="4" fill="#059669"/>
-  <rect x="568.8" y="164" width="35.8" height="28" rx="2" fill="#34d399"/>
-  <text x="254" y="182" class="val-white">84.9 MB</text>
-  <rect x="610.6" y="168" width="176" height="20" rx="3" fill="#ffffff" opacity="0.9"/>
-  <text x="614.6" y="182" class="val-green">94.4 MB (39.8 MB free)</text>
-  <text x="234" y="219" text-anchor="end" class="label">Chronos-3 Small · Back</text>
-  <text x="234" y="232" text-anchor="end" class="label-muted">156M shard B · 84.4 MB</text>
-  <rect x="246" y="206" width="320.7" height="28" rx="4" fill="#0d9488"/>
-  <rect x="566.7" y="206" width="40.7" height="28" rx="2" fill="#2dd4bf"/>
-  <text x="254" y="224" class="val-white">84.4 MB</text>
-  <rect x="613.3" y="210" width="176" height="20" rx="3" fill="#ffffff" opacity="0.9"/>
-  <text x="617.3" y="224" class="val-green">95.1 MB (39.1 MB free)</text>
-  <text x="234" y="261" text-anchor="end" class="label">Chronos-2 Edge (1-Worker)</text>
-  <text x="234" y="274" text-anchor="end" class="label-muted">120M · 88.7 MB weights</text>
-  <rect x="246" y="248" width="337.2" height="28" rx="4" fill="#64748b"/>
-  <rect x="583.2" y="248" width="27.2" height="28" rx="2" fill="#94a3b8"/>
-  <text x="254" y="266" class="val-white">88.7 MB</text>
-  <rect x="616.3" y="252" width="176" height="20" rx="3" fill="#ffffff" opacity="0.9"/>
-  <text x="620.3" y="266" class="val-green">95.9 MB (38.3 MB free)</text>
-  <text x="28" y="340" class="section">2. Paired Warm Latency: Local workerd CPU vs Live Cloudflare Edge (HTTPS p50, lower is faster)</text>
-  <rect x="28" y="354" width="454" height="178" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-  <text x="42" y="376" class="label">Local workerd CPU Median (ms)</text>
-  <line x1="74" y1="494.0" x2="466" y2="494.0" stroke="#e2e8f0"/>
-  <text x="68" y="497.5" text-anchor="end" class="axis">0</text>
-  <line x1="74" y1="468.5" x2="466" y2="468.5" stroke="#e2e8f0"/>
-  <text x="68" y="472.0" text-anchor="end" class="axis">100</text>
-  <line x1="74" y1="443.0" x2="466" y2="443.0" stroke="#e2e8f0"/>
-  <text x="68" y="446.5" text-anchor="end" class="axis">200</text>
-  <line x1="74" y1="417.5" x2="466" y2="417.5" stroke="#e2e8f0"/>
-  <text x="68" y="421.0" text-anchor="end" class="axis">300</text>
-  <line x1="74" y1="392.0" x2="466" y2="392.0" stroke="#e2e8f0"/>
-  <text x="68" y="395.5" text-anchor="end" class="axis">400</text>
-  <rect x="89.3" y="489.4" width="30.0" height="4.6" rx="3" fill="#2563eb"/>
-  <text x="104.3" y="485.4" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">18.2</text>
-  <rect x="124.3" y="483.9" width="30.0" height="10.1" rx="3" fill="#64748b"/>
-  <text x="139.3" y="479.9" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">39.6</text>
-  <rect x="159.3" y="477.3" width="30.0" height="16.7" rx="3" fill="#059669"/>
-  <text x="174.3" y="473.3" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">65.4</text>
-  <text x="139.3" y="510" text-anchor="middle" class="label" style="font-size:10px">168/64</text>
-  <rect x="220.0" y="485.9" width="30.0" height="8.1" rx="3" fill="#2563eb"/>
-  <text x="235.0" y="481.9" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">31.7</text>
-  <rect x="255.0" y="470.2" width="30.0" height="23.8" rx="3" fill="#64748b"/>
-  <text x="270.0" y="466.2" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">93.2</text>
-  <rect x="290.0" y="464.2" width="30.0" height="29.8" rx="3" fill="#059669"/>
-  <text x="305.0" y="460.2" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">117</text>
-  <text x="270.0" y="510" text-anchor="middle" class="label" style="font-size:10px">512/64</text>
-  <rect x="350.7" y="465.7" width="30.0" height="28.3" rx="3" fill="#2563eb"/>
-  <text x="365.7" y="461.7" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">111</text>
-  <rect x="385.7" y="430.8" width="30.0" height="63.2" rx="3" fill="#64748b"/>
-  <text x="400.7" y="426.8" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">248</text>
-  <rect x="420.7" y="405.7" width="30.0" height="88.3" rx="3" fill="#059669"/>
-  <text x="435.7" y="401.7" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">346</text>
-  <text x="400.7" y="510" text-anchor="middle" class="label" style="font-size:10px">512/1024</text>
-  <rect x="498" y="354" width="454" height="178" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-  <text x="512" y="376" class="label">Live Cloudflare Edge End-to-End HTTPS p50 (ms)</text>
-  <line x1="544" y1="494.0" x2="936" y2="494.0" stroke="#e2e8f0"/>
-  <text x="538" y="497.5" text-anchor="end" class="axis">0</text>
-  <line x1="544" y1="469.7" x2="936" y2="469.7" stroke="#e2e8f0"/>
-  <text x="538" y="473.2" text-anchor="end" class="axis">250</text>
-  <line x1="544" y1="445.4" x2="936" y2="445.4" stroke="#e2e8f0"/>
-  <text x="538" y="448.9" text-anchor="end" class="axis">500</text>
-  <line x1="544" y1="421.1" x2="936" y2="421.1" stroke="#e2e8f0"/>
-  <text x="538" y="424.6" text-anchor="end" class="axis">750</text>
-  <line x1="544" y1="396.9" x2="936" y2="396.9" stroke="#e2e8f0"/>
-  <text x="538" y="400.4" text-anchor="end" class="axis">1000</text>
-  <rect x="559.3" y="479.7" width="30.0" height="14.3" rx="3" fill="#2563eb"/>
-  <text x="574.3" y="475.7" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">147</text>
-  <rect x="594.3" y="468.6" width="30.0" height="25.4" rx="3" fill="#64748b"/>
-  <text x="609.3" y="464.6" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">261</text>
-  <rect x="629.3" y="462.1" width="30.0" height="31.9" rx="3" fill="#059669"/>
-  <text x="644.3" y="458.1" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">329</text>
-  <text x="609.3" y="510" text-anchor="middle" class="label" style="font-size:10px">512/64</text>
-  <rect x="690.0" y="457.3" width="30.0" height="36.7" rx="3" fill="#2563eb"/>
-  <text x="705.0" y="453.3" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">378</text>
-  <rect x="725.0" y="434.1" width="30.0" height="59.9" rx="3" fill="#64748b"/>
-  <text x="740.0" y="430.1" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">617</text>
-  <rect x="760.0" y="402.0" width="30.0" height="92.0" rx="3" fill="#059669"/>
-  <text x="775.0" y="398.0" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">948</text>
-  <text x="740.0" y="510" text-anchor="middle" class="label" style="font-size:10px">512/1024</text>
-  <rect x="820.7" y="475.6" width="30.0" height="18.4" rx="3" fill="#2563eb"/>
-  <text x="835.7" y="471.6" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">190</text>
-  <rect x="855.7" y="447.2" width="30.0" height="46.8" rx="3" fill="#64748b"/>
-  <text x="870.7" y="443.2" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">481</text>
-  <rect x="890.7" y="426.1" width="30.0" height="67.9" rx="3" fill="#059669"/>
-  <text x="905.7" y="422.1" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">699</text>
-  <text x="870.7" y="510" text-anchor="middle" class="label" style="font-size:10px">8192/1024 (÷10)</text>
-  <rect x="28" y="547" width="12" height="12" rx="3" fill="#2563eb"/>
-  <text x="46" y="557" class="label" style="font-size:10px">Chronos-3 Mini (1-Worker, 46M)</text>
-  <rect x="304" y="547" width="12" height="12" rx="3" fill="#64748b"/>
-  <text x="322" y="557" class="label" style="font-size:10px">Chronos-2 Edge (1-Worker, 120M)</text>
-  <rect x="586" y="547" width="12" height="12" rx="3" fill="#059669"/>
-  <text x="604" y="557" class="label" style="font-size:10px">Chronos-3 Small (2-Worker Service Binding, 156M)</text>
+  <rect x="0.5" y="0.5" width="979" height="585" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="28" y="34" class="title">Memory Budget &amp; Speed: Chronos-3 vs. Chronos-2 in Local workerd</text>
+  <text x="28" y="54" class="sub">All targets stay below the 96 MB safe cap (128 MiB ceiling) while cutting warm latency up to 4.7× vs. Chronos-2.</text>
+  <text x="28" y="84" class="section">1. Peak WASM Linear Memory (8,192 / 1,024 + AggHead &amp; MAX_ROW_TOKENS=768) vs. 96 MB Safe Cap &amp; 128 MiB Wall</text>
+  <rect x="248" y="114" width="385.1" height="178" fill="#f8fafc"/>
+  <rect x="633.1" y="114" width="153.2" height="178" fill="#fffbeb"/>
+  <rect x="786.4" y="114" width="143.6" height="178" fill="#fef2f2"/>
+  <line x1="248.0" y1="114" x2="248.0" y2="292" stroke="#e2e8f0"/>
+  <text x="248.0" y="307" text-anchor="middle" class="axis">0 MB</text>
+  <line x1="376.4" y1="114" x2="376.4" y2="292" stroke="#e2e8f0"/>
+  <text x="376.4" y="307" text-anchor="middle" class="axis">32 MB</text>
+  <line x1="504.8" y1="114" x2="504.8" y2="292" stroke="#e2e8f0"/>
+  <text x="504.8" y="307" text-anchor="middle" class="axis">64 MB</text>
+  <line x1="633.1" y1="114" x2="633.1" y2="292" stroke="#e2e8f0"/>
+  <text x="633.1" y="307" text-anchor="middle" class="axis">96 MB</text>
+  <line x1="761.5" y1="114" x2="761.5" y2="292" stroke="#e2e8f0"/>
+  <text x="761.5" y="307" text-anchor="middle" class="axis">128 MB</text>
+  <line x1="889.9" y1="114" x2="889.9" y2="292" stroke="#e2e8f0"/>
+  <text x="889.9" y="307" text-anchor="middle" class="axis">160 MB</text>
+  <line x1="633.1" y1="110" x2="633.1" y2="292" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4,3"/>
+  <text x="628.1" y="106" text-anchor="end" class="badge" style="fill:#b45309">Safe Cap (96 MB)</text>
+  <line x1="786.4" y1="110" x2="786.4" y2="292" stroke="#dc2626" stroke-width="2" stroke-dasharray="5,4"/>
+  <text x="792.4" y="106" text-anchor="start" class="badge-warn">128 MiB Wall (134.2 MB)</text>
+  <text x="236" y="137" text-anchor="end" class="label">Chronos-3 Mini (1-Worker)</text>
+  <text x="236" y="150" text-anchor="end" class="label-muted">50.2 MB .bin + precomp</text>
+  <rect x="248" y="124" width="201.6" height="28" rx="4" fill="#2563eb"/>
+  <rect x="449.6" y="124" width="147.1" height="28" rx="2" fill="#60a5fa"/>
+  <text x="256" y="142" class="val-white">50.2 MB</text>
+  <rect x="602.6" y="128" width="166" height="20" rx="3" fill="#ffffff" opacity="0.92"/>
+  <text x="606.6" y="142" class="val-green">86.9 MB (9.1 MB &lt; cap)</text>
+  <text x="236" y="179" text-anchor="end" class="label">Chronos-3 Small · Front</text>
+  <text x="236" y="192" text-anchor="end" class="label-muted">156M shard A · 84.9 MB</text>
+  <rect x="248" y="166" width="340.8" height="28" rx="4" fill="#059669"/>
+  <rect x="588.8" y="166" width="38.9" height="28" rx="2" fill="#34d399"/>
+  <text x="256" y="184" class="val-white">84.9 MB</text>
+  <rect x="633.6" y="170" width="166" height="20" rx="3" fill="#ffffff" opacity="0.92"/>
+  <text x="637.6" y="184" class="val-green">94.6 MB (1.4 MB &lt; cap)</text>
+  <text x="236" y="221" text-anchor="end" class="label">Chronos-3 Small · Back</text>
+  <text x="236" y="234" text-anchor="end" class="label-muted">156M shard B · 84.4 MB</text>
+  <rect x="248" y="208" width="338.6" height="28" rx="4" fill="#0d9488"/>
+  <rect x="586.6" y="208" width="39.3" height="28" rx="2" fill="#2dd4bf"/>
+  <text x="256" y="226" class="val-white">84.4 MB</text>
+  <rect x="631.8" y="212" width="166" height="20" rx="3" fill="#ffffff" opacity="0.92"/>
+  <text x="635.8" y="226" class="val-green">94.2 MB (1.8 MB &lt; cap)</text>
+  <text x="236" y="263" text-anchor="end" class="label">Chronos-2 Edge (1-Worker)</text>
+  <text x="236" y="276" text-anchor="end" class="label-muted">120M · 88.7 MB weights</text>
+  <rect x="248" y="250" width="356.0" height="28" rx="4" fill="#64748b"/>
+  <rect x="604.0" y="250" width="28.7" height="28" rx="2" fill="#94a3b8"/>
+  <text x="256" y="268" class="val-white">88.7 MB</text>
+  <rect x="638.6" y="254" width="166" height="20" rx="3" fill="#ffffff" opacity="0.92"/>
+  <text x="642.6" y="268" class="val-green">95.9 MB (0.1 MB &lt; cap)</text>
+  <text x="28" y="342" class="section">2. Local workerd Warm Median Latency: Chronos-2 vs. Chronos-3 Mini Baseline (9407a96) vs. Optimized (3c091b2)</text>
+  <rect x="28" y="356" width="454" height="182" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="42" y="378" class="label">Short &amp; Medium Workloads (ms, lower is faster)</text>
+  <line x1="78" y1="500.0" x2="466" y2="500.0" stroke="#e2e8f0"/>
+  <text x="72" y="503.5" text-anchor="end" class="axis">0</text>
+  <line x1="78" y1="474.0" x2="466" y2="474.0" stroke="#e2e8f0"/>
+  <text x="72" y="477.5" text-anchor="end" class="axis">70</text>
+  <line x1="78" y1="448.0" x2="466" y2="448.0" stroke="#e2e8f0"/>
+  <text x="72" y="451.5" text-anchor="end" class="axis">140</text>
+  <line x1="78" y1="422.0" x2="466" y2="422.0" stroke="#e2e8f0"/>
+  <text x="72" y="425.5" text-anchor="end" class="axis">210</text>
+  <line x1="78" y1="396.0" x2="466" y2="396.0" stroke="#e2e8f0"/>
+  <text x="72" y="399.5" text-anchor="end" class="axis">280</text>
+  <rect x="92.7" y="485.3" width="30.0" height="14.7" rx="3" fill="#64748b"/>
+  <text x="107.7" y="481.3" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">39.6</text>
+  <rect x="127.7" y="493.2" width="30.0" height="6.8" rx="3" fill="#93c5fd"/>
+  <text x="142.7" y="489.2" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">18.4</text>
+  <rect x="162.7" y="495.9" width="30.0" height="4.1" rx="3" fill="#2563eb"/>
+  <text x="177.7" y="491.9" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">11.0</text>
+  <text x="142.7" y="516" text-anchor="middle" class="label" style="font-size:10px">168/64</text>
+  <rect x="222.0" y="465.4" width="30.0" height="34.6" rx="3" fill="#64748b"/>
+  <text x="237.0" y="461.4" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">93.2</text>
+  <rect x="257.0" y="488.2" width="30.0" height="11.8" rx="3" fill="#93c5fd"/>
+  <text x="272.0" y="484.2" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">31.9</text>
+  <rect x="292.0" y="492.7" width="30.0" height="7.3" rx="3" fill="#2563eb"/>
+  <text x="307.0" y="488.7" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">19.7</text>
+  <text x="272.0" y="516" text-anchor="middle" class="label" style="font-size:10px">512/64</text>
+  <rect x="351.3" y="408.0" width="30.0" height="92.0" rx="3" fill="#64748b"/>
+  <text x="366.3" y="404.0" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">248</text>
+  <rect x="386.3" y="458.9" width="30.0" height="41.1" rx="3" fill="#93c5fd"/>
+  <text x="401.3" y="454.9" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">111</text>
+  <rect x="421.3" y="477.2" width="30.0" height="22.8" rx="3" fill="#2563eb"/>
+  <text x="436.3" y="473.2" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">61.4</text>
+  <text x="401.3" y="516" text-anchor="middle" class="label" style="font-size:10px">512/1024</text>
+  <rect x="498" y="356" width="454" height="182" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="512" y="378" class="label">Max Context (8,192/1,024 ms) &amp; 43-Task Suite (×100 ms)</text>
+  <line x1="548" y1="500.0" x2="936" y2="500.0" stroke="#e2e8f0"/>
+  <text x="542" y="503.5" text-anchor="end" class="axis">0</text>
+  <line x1="548" y1="474.0" x2="936" y2="474.0" stroke="#e2e8f0"/>
+  <text x="542" y="477.5" text-anchor="end" class="axis">450</text>
+  <line x1="548" y1="448.0" x2="936" y2="448.0" stroke="#e2e8f0"/>
+  <text x="542" y="451.5" text-anchor="end" class="axis">900</text>
+  <line x1="548" y1="422.0" x2="936" y2="422.0" stroke="#e2e8f0"/>
+  <text x="542" y="425.5" text-anchor="end" class="axis">1350</text>
+  <line x1="548" y1="396.0" x2="936" y2="396.0" stroke="#e2e8f0"/>
+  <text x="542" y="399.5" text-anchor="end" class="axis">1800</text>
+  <rect x="595.0" y="407.7" width="30.0" height="92.3" rx="3" fill="#64748b"/>
+  <text x="610.0" y="403.7" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">1597</text>
+  <rect x="630.0" y="460.4" width="30.0" height="39.6" rx="3" fill="#93c5fd"/>
+  <text x="645.0" y="456.4" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">686</text>
+  <rect x="665.0" y="479.8" width="30.0" height="20.2" rx="3" fill="#2563eb"/>
+  <text x="680.0" y="475.8" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">349</text>
+  <text x="645.0" y="516" text-anchor="middle" class="label" style="font-size:10px">8,192/1,024 (ms)</text>
+  <rect x="789.0" y="487.4" width="30.0" height="12.6" rx="3" fill="#64748b"/>
+  <text x="804.0" y="483.4" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">218</text>
+  <rect x="824.0" y="494.6" width="30.0" height="5.4" rx="3" fill="#93c5fd"/>
+  <text x="839.0" y="490.6" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">93.6</text>
+  <rect x="859.0" y="496.6" width="30.0" height="3.4" rx="3" fill="#2563eb"/>
+  <text x="874.0" y="492.6" text-anchor="middle" class="axis" style="fill:#0f172a;font-weight:700">58.9</text>
+  <text x="839.0" y="516" text-anchor="middle" class="label" style="font-size:10px">43 Tasks (×0.1s)</text>
+  <rect x="28" y="553" width="12" height="12" rx="3" fill="#64748b"/>
+  <text x="46" y="563" class="label" style="font-size:10px">Chronos-2 Edge (120M, 1-Worker)</text>
+  <rect x="334" y="553" width="12" height="12" rx="3" fill="#93c5fd"/>
+  <text x="352" y="563" class="label" style="font-size:10px">Chronos-3 Mini Initial (9407a96)</text>
+  <rect x="640" y="553" width="12" height="12" rx="3" fill="#2563eb"/>
+  <text x="658" y="563" class="label" style="font-size:10px">Chronos-3 Mini Optimized (3c091b2)</text>
 </svg>
