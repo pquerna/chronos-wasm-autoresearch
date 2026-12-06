@@ -2,9 +2,9 @@
 """Deterministic C3EDGE01 weight exporter for pinned Amazon Chronos-3 checkpoints.
 
 Produces three compile-time-static artifacts (zero calibration data):
-  - mini        (variant 1): Single all-in-one Worker (6L, D=512, FF=2048, ~56 MB)
-  - small-front (variant 2): 2-Worker pipeline shard A (L0..6 + front/text, ~85 MB)
-  - small-back  (variant 3): 2-Worker pipeline shard B (L7..11 + output + agg, ~84 MB)
+  - mini        (variant 1): Single all-in-one Worker (6L, D=512, FF=2048, 50.24 MB)
+  - small-front (variant 2): 2-Worker pipeline shard A (L0..6 + front/text, 84.94 MB)
+  - small-back  (variant 3): 2-Worker pipeline shard B (L7..11 + output + agg, 84.39 MB)
 """
 import argparse
 import hashlib
@@ -269,6 +269,7 @@ def pack_variant(name: str):
         'hasFront': v['front'],
         'hasBack': v['back'],
         'aggQ6': v['agg_q6'],
+        'ioInnerQ8': v['io_inner_q8'],
     }
     gen = ROOT / 'worker/generated'
     gen.mkdir(parents=True, exist_ok=True)

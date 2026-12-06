@@ -1,7 +1,7 @@
 //! C3EDGE01: Specialized WebAssembly SIMD128 inference engine for Amazon Chronos-3.
 //!
 //! Compiles into three zero-generality targets via Cargo features:
-//!   - `c3-mini`        (variant 1): Full 46M all-in-one Worker (55.76 MB weights, ~63 MB WASM)
+//!   - `c3-mini`        (variant 1): Full 46M all-in-one Worker (50.24 MB weights, 79.36 MB peak WASM linear RAM, ~138 KB .wasm)
 //!   - `c3-small-front` (variant 2): 2-Worker 156M shard A — front/text + L0..6 (84.94 MB weights)
 //!   - `c3-small-back`  (variant 3): 2-Worker 156M shard B — L7..11 + output + agg (84.39 MB weights)
 //!
@@ -3134,12 +3134,12 @@ fn run_back_stage(
                 }
                 while step < horizon {
                     let z0 = *np.add(step);
-                    let mut prev = (if skip { z0 } else { z0.sinh() }) * scale + loc;
+                    let mut prev = (if skip { z0 } else { z0.clamp(-87.0, 87.0).sinh() }) * scale + loc;
                     *dp.add(q_lo * horizon + step) = prev;
                     for q in (q_lo + 1)..=q_hi {
                         let rq = q - q_lo;
                         let z = *np.add(rq * h_full + step);
-                        let val = (if skip { z } else { z.sinh() }) * scale + loc;
+                        let val = (if skip { z } else { z.clamp(-87.0, 87.0).sinh() }) * scale + loc;
                         if val >= prev { prev = val; }
                         *dp.add(q * horizon + step) = prev;
                     }
@@ -3191,7 +3191,7 @@ fn run_aggregation_head(
                 if !skip {
                     let dst_row = &mut result_dst[q * horizon..(q + 1) * horizon];
                     for t in 0..horizon {
-                        dst_row[t] = nq_row[t].sinh();
+                        dst_row[t] = nq_row[t].clamp(-87.0, 87.0).sinh();
                     }
                 }
             } else {
@@ -3209,7 +3209,7 @@ fn run_aggregation_head(
                             t += 4;
                         }
                         while t < horizon {
-                            *dp.add(t) = (*np.add(t)).sinh();
+                            *dp.add(t) = (*np.add(t)).clamp(-87.0, 87.0).sinh();
                             t += 1;
                         }
                     }
@@ -3426,7 +3426,7 @@ fn run_aggregation_head(
         let max_p = per_max[q] + gate * softplus(corr[Q + q]);
         let min_p = per_min[q] - gate * softplus(corr[2 * Q + q]);
         mean_p = mean_p.max(min_p).min(max_p);
-        let unscale = |z: f32| -> f32 { (if skip { z } else { z.sinh() }) * scale + loc };
+        let unscale = |z: f32| -> f32 { (if skip { z } else { z.clamp(-87.0, 87.0).sinh() }) * scale + loc };
         let vals = [unscale(mean_p) * (num_steps as f32), unscale(max_p), unscale(min_p)];
         for a in 0..3 {
             let v = if q == 0 || vals[a] >= prev[a] { vals[a] } else { prev[a] };
@@ -3842,6 +3842,10 @@ pub extern "C" fn run_forecast(
             return 0;
         }
         let s = &mut *st;
+        #[cfg(feature = "c3-mini")]
+        let (q_lo, q_hi) = (s.q_lo, s.q_hi);
+        s.q_lo = 0;
+        s.q_hi = Q - 1;
         let ok = run_front_stage(
             &s.weights,
             n_rows,
@@ -3867,10 +3871,6 @@ pub extern "C" fn run_forecast(
         }
         #[cfg(feature = "c3-mini")]
         {
-            let q_lo = s.q_lo;
-            let q_hi = s.q_hi;
-            s.q_lo = 0;
-            s.q_hi = Q - 1;
             run_encoder_layers(&s.weights, &s.meta, &mut s.scratch, &s.group_ov_vals, &s.group_ov_scales);
             run_back_stage(&s.weights, &s.meta, &mut s.scratch, q_lo, q_hi, &mut s.result, &mut s.agg_result, &s.fp32_4out_buf);
             let q_lo_eff = if has_agg != 0 { 0 } else { q_lo };
@@ -4056,6 +4056,11 @@ pub extern "C" fn run_forecast_accurate(
         if !st.ready {
             return 0;
         }
+        let s = &mut *st;
+        let raw_lo = s.q_lo;
+        let raw_hi = s.q_hi;
+        s.q_lo = 0;
+        s.q_hi = Q - 1;
         if !(1..=MAX_ROWS).contains(&n_rows)
             || !(1..=MAX_TARGETS).contains(&n_targets)
             || n_targets > n_rows
@@ -4065,11 +4070,6 @@ pub extern "C" fn run_forecast_accurate(
         {
             return 0;
         }
-        let s = &mut *st;
-        let raw_lo = s.q_lo;
-        let raw_hi = s.q_hi;
-        s.q_lo = 0;
-        s.q_hi = Q - 1;
         let q_lo = raw_lo.min(Q - 1 - raw_hi).min(MEDIAN_IDX);
         let q_hi = raw_hi.max(Q - 1 - raw_lo).max(MEDIAN_IDX);
 
