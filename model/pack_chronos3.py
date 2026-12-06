@@ -118,18 +118,19 @@ def write_q6_g64(dst, arr, pad_cols: int | None = None):
     dst.write(high2.tobytes())
 
 
-def write_front(dst, t):
-    # input_patch_embedding (all FP16 weights, FP32 biases)
+def write_front(dst, t, io_inner_q8: bool = False):
+    w_inner = write_q8_g64 if io_inner_q8 else write_f16
+    # input_patch_embedding (inner output_layer optional Q8_G64; outer layers FP16)
     write_f16(dst, t.get_tensor('input_patch_embedding.hidden_layer.weight'))
     write_f32(dst, t.get_tensor('input_patch_embedding.hidden_layer.bias'))
-    write_f16(dst, t.get_tensor('input_patch_embedding.output_layer.weight'))
+    w_inner(dst, t.get_tensor('input_patch_embedding.output_layer.weight'))
     write_f32(dst, t.get_tensor('input_patch_embedding.output_layer.bias'))
     write_f16(dst, t.get_tensor('input_patch_embedding.residual_layer.weight'))
     write_f32(dst, t.get_tensor('input_patch_embedding.residual_layer.bias'))
-    # frame.mlp (all FP16 weights, FP32 biases)
+    # frame.mlp (inner output_layer optional Q8_G64; outer layers FP16)
     write_f16(dst, t.get_tensor('frame.mlp.hidden_layer.weight'))
     write_f32(dst, t.get_tensor('frame.mlp.hidden_layer.bias'))
-    write_f16(dst, t.get_tensor('frame.mlp.output_layer.weight'))
+    w_inner(dst, t.get_tensor('frame.mlp.output_layer.weight'))
     write_f32(dst, t.get_tensor('frame.mlp.output_layer.bias'))
     write_f16(dst, t.get_tensor('frame.mlp.residual_layer.weight'))
     write_f32(dst, t.get_tensor('frame.mlp.residual_layer.bias'))
@@ -176,13 +177,14 @@ def write_encoder_layer(dst, t, idx: int):
     write_q8_g64(dst, wo[:, order])
 
 
-def write_back(dst, t, d_model: int, agg_q6: bool):
+def write_back(dst, t, d_model: int, agg_q6: bool, io_inner_q8: bool = False):
     qfn = write_q6_g64 if agg_q6 else write_q8_g64
+    w_inner = write_q8_g64 if io_inner_q8 else write_f16
     pad_tok = d_model + 64  # D + 17 padded up to multiple of 64
     # encoder.final_layer_norm
     write_f32(dst, t.get_tensor('encoder.final_layer_norm.weight'))
-    # output_patch_embedding (ALL 103 quantiles in lossless native FP16, FP32 biases)
-    write_f16(dst, t.get_tensor('output_patch_embedding.hidden_layer.weight'))
+    # output_patch_embedding (output & residual always lossless native FP16)
+    w_inner(dst, t.get_tensor('output_patch_embedding.hidden_layer.weight'))
     write_f32(dst, t.get_tensor('output_patch_embedding.hidden_layer.bias'))
     write_f16(dst, t.get_tensor('output_patch_embedding.output_layer.weight'))
     write_f32(dst, t.get_tensor('output_patch_embedding.output_layer.bias'))
@@ -223,9 +225,9 @@ def write_back(dst, t, d_model: int, agg_q6: bool):
 
 
 VARIANTS = {
-    'mini':        {'size': 'mini',  'id': 1, 'd_model': 512, 'layers': range(0, 6),  'front': True,  'back': True,  'agg_q6': True,  'meta_file': 'artifact-c3-mini.json'},
-    'small-front': {'size': 'small', 'id': 2, 'd_model': 768, 'layers': range(0, 7),  'front': True,  'back': False, 'agg_q6': False, 'meta_file': 'artifact-c3-small-front.json'},
-    'small-back':  {'size': 'small', 'id': 3, 'd_model': 768, 'layers': range(7, 12), 'front': False, 'back': True,  'agg_q6': True,  'meta_file': 'artifact-c3-small-back.json'},
+    'mini':        {'size': 'mini',  'id': 1, 'd_model': 512, 'layers': range(0, 6),  'front': True,  'back': True,  'agg_q6': True,  'io_inner_q8': True,  'meta_file': 'artifact-c3-mini.json'},
+    'small-front': {'size': 'small', 'id': 2, 'd_model': 768, 'layers': range(0, 7),  'front': True,  'back': False, 'agg_q6': False, 'io_inner_q8': False, 'meta_file': 'artifact-c3-small-front.json'},
+    'small-back':  {'size': 'small', 'id': 3, 'd_model': 768, 'layers': range(7, 12), 'front': False, 'back': True,  'agg_q6': True,  'io_inner_q8': False, 'meta_file': 'artifact-c3-small-back.json'},
 }
 
 
@@ -241,11 +243,11 @@ def pack_variant(name: str):
                 dst.write(b'C3EDGE01')
                 dst.write(np.asarray([v['id'], 0], dtype='<u4').tobytes())
                 if v['front']:
-                    write_front(dst, t)
+                    write_front(dst, t, io_inner_q8=v['io_inner_q8'])
                 for layer_idx in v['layers']:
                     write_encoder_layer(dst, t, layer_idx)
                 if v['back']:
-                    write_back(dst, t, v['d_model'], agg_q6=v['agg_q6'])
+                    write_back(dst, t, v['d_model'], agg_q6=v['agg_q6'], io_inner_q8=v['io_inner_q8'])
             dst.close()
             digest = sha256_file(tmp)
             final = out_dir / f'{digest}.bin'

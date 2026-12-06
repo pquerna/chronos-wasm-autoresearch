@@ -26,7 +26,8 @@ mod cfg {
     pub const HAS_BACK: bool = true;
     pub const IS_LAST_SHARD: bool = true;
     pub const AGG_Q6: bool = true;
-    pub const EXPECTED_BYTES: usize = 53_291_080;
+    pub const IO_INNER_Q8: bool = true;
+    pub const EXPECTED_BYTES: usize = 50_243_656;
 }
 
 #[cfg(all(feature = "c3-small-front", not(feature = "c3-mini")))]
@@ -40,6 +41,7 @@ mod cfg {
     pub const HAS_BACK: bool = false;
     pub const IS_LAST_SHARD: bool = false;
     pub const AGG_Q6: bool = false;
+    pub const IO_INNER_Q8: bool = false;
     pub const EXPECTED_BYTES: usize = 84_939_952;
 }
 
@@ -54,6 +56,7 @@ mod cfg {
     pub const HAS_BACK: bool = true;
     pub const IS_LAST_SHARD: bool = true;
     pub const AGG_Q6: bool = true;
+    pub const IO_INNER_Q8: bool = false;
     pub const EXPECTED_BYTES: usize = 84_390_056;
 }
 
@@ -133,6 +136,9 @@ const fn q6_bytes(rows: usize, cols: usize) -> usize {
 const fn agg_q_bytes(rows: usize, cols: usize) -> usize {
     if AGG_Q6 { q6_bytes(rows, cols) } else { q8_bytes(rows, cols) }
 }
+const fn io_inner_bytes(rows: usize, cols: usize) -> usize {
+    if IO_INNER_Q8 { q8_bytes(rows, cols) } else { fp16_bytes(rows, cols) }
+}
 
 const OFF_HEADER: usize = 0;
 
@@ -140,13 +146,13 @@ const OFF_HEADER: usize = 0;
 const OFF_IN_HID_W: usize = OFF_HEADER + 16;
 const OFF_IN_HID_B: usize = OFF_IN_HID_W + fp16_bytes(FF, IN_WIDTH);
 const OFF_IN_OUT_W: usize = OFF_IN_HID_B + vec_bytes(FF);
-const OFF_IN_OUT_B: usize = OFF_IN_OUT_W + fp16_bytes(D, FF);
+const OFF_IN_OUT_B: usize = OFF_IN_OUT_W + io_inner_bytes(D, FF);
 const OFF_IN_RES_W: usize = OFF_IN_OUT_B + vec_bytes(D);
 const OFF_IN_RES_B: usize = OFF_IN_RES_W + fp16_bytes(D, IN_WIDTH);
 const OFF_FRAME_HID_W: usize = OFF_IN_RES_B + vec_bytes(D);
 const OFF_FRAME_HID_B: usize = OFF_FRAME_HID_W + fp16_bytes(FF, FRAME_IN);
 const OFF_FRAME_OUT_W: usize = OFF_FRAME_HID_B + vec_bytes(FF);
-const OFF_FRAME_OUT_B: usize = OFF_FRAME_OUT_W + fp16_bytes(D, FF);
+const OFF_FRAME_OUT_B: usize = OFF_FRAME_OUT_W + io_inner_bytes(D, FF);
 const OFF_FRAME_RES_W: usize = OFF_FRAME_OUT_B + vec_bytes(D);
 const OFF_FRAME_RES_B: usize = OFF_FRAME_RES_W + fp16_bytes(D, FRAME_IN);
 const OFF_TEXT_SENTINEL: usize = OFF_FRAME_RES_B + vec_bytes(D);
@@ -190,7 +196,7 @@ const OFF_BACK: usize = OFF_LAYERS + NUM_LAYERS * LAYER_STRIDE;
 // Back section offsets (valid when HAS_BACK)
 const OFF_FINAL_NORM: usize = OFF_BACK;
 const OFF_OUT_HID_W: usize = OFF_FINAL_NORM + vec_bytes(D);
-const OFF_OUT_HID_B: usize = OFF_OUT_HID_W + fp16_bytes(FF, D);
+const OFF_OUT_HID_B: usize = OFF_OUT_HID_W + io_inner_bytes(FF, D);
 const OFF_OUT_OUT_W: usize = OFF_OUT_HID_B + vec_bytes(FF);
 const OFF_OUT_OUT_B: usize = OFF_OUT_OUT_W + fp16_bytes(OUT_WIDTH, FF);
 const OFF_OUT_RES_W: usize = OFF_OUT_OUT_B + vec_bytes(OUT_WIDTH);
@@ -951,13 +957,9 @@ fn fp16_tile_16<const TOKENS: usize>(
 #[cfg(feature = "c3-mini")]
 const FP32_IN_HID: usize = 0;
 #[cfg(feature = "c3-mini")]
-const FP32_IN_OUT: usize = FP32_IN_HID + FF * IN_WIDTH;
+const FP32_IN_RES: usize = FP32_IN_HID + FF * IN_WIDTH;
 #[cfg(feature = "c3-mini")]
-const FP32_IN_RES: usize = FP32_IN_OUT + D * FF;
-#[cfg(feature = "c3-mini")]
-const FP32_OUT_HID: usize = FP32_IN_RES + D * IN_WIDTH;
-#[cfg(feature = "c3-mini")]
-const FP32_OUT_OUT: usize = FP32_OUT_HID + FF * D;
+const FP32_OUT_OUT: usize = FP32_IN_RES + D * IN_WIDTH;
 #[cfg(feature = "c3-mini")]
 const FP32_OUT_RES: usize = FP32_OUT_OUT + OUT_WIDTH * FF;
 #[cfg(feature = "c3-mini")]
@@ -2723,16 +2725,18 @@ fn run_front_stage_inner(
             }
             let dst_off = (num_text_tokens + p_base) * D;
             #[cfg(feature = "c3-mini")]
-            let (in_hid_w, in_out_w, in_res_w) = (
-                &fp32_4out[FP32_IN_HID..],
-                &fp32_4out[FP32_IN_OUT..],
-                &fp32_4out[FP32_IN_RES..],
-            );
+            let (in_hid_w, in_res_w) = (&fp32_4out[FP32_IN_HID..], &fp32_4out[FP32_IN_RES..]);
             #[cfg(not(feature = "c3-mini"))]
-            let (in_hid_w, in_out_w, in_res_w) = (fp32_4out, fp32_4out, fp32_4out);
+            let (in_hid_w, in_res_w) = (fp32_4out, fp32_4out);
             io_mat_bias(w, OFF_IN_HID_W, OFF_IN_HID_B, in_hid_w, IN_WIDTH, FF, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF], false);
             silu_inplace(&mut s.ff_hid[..ch * FF]);
-            io_mat_bias(w, OFF_IN_OUT_W, OFF_IN_OUT_B, in_out_w, FF, D, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D], false);
+            if IO_INNER_Q8 {
+                s.qt.prepare(FF, &s.ff_hid[..ch * FF], ch);
+                q8_mat_prepared::<FF>(w, OFF_IN_OUT_W, D, &s.qt, ch, &mut row_st[dst_off..dst_off + ch * D]);
+                add_bias_bytes(&mut row_st[dst_off..dst_off + ch * D], ch, D, w, OFF_IN_OUT_B);
+            } else {
+                fp16_mat_bias(w, OFF_IN_OUT_W, OFF_IN_OUT_B, FF, D, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D], false);
+            }
             io_mat_bias(w, OFF_IN_RES_W, OFF_IN_RES_B, in_res_w, IN_WIDTH, D, &patches[..ch * IN_WIDTH], ch, &mut row_st[dst_off..dst_off + ch * D], true);
             p_base += ch;
         }
@@ -2788,16 +2792,18 @@ fn run_front_stage_inner(
             }
             let dst_off = (num_text_tokens + c + 1 + f_base) * D;
             #[cfg(feature = "c3-mini")]
-            let (in_hid_w, in_out_w, in_res_w) = (
-                &fp32_4out[FP32_IN_HID..],
-                &fp32_4out[FP32_IN_OUT..],
-                &fp32_4out[FP32_IN_RES..],
-            );
+            let (in_hid_w, in_res_w) = (&fp32_4out[FP32_IN_HID..], &fp32_4out[FP32_IN_RES..]);
             #[cfg(not(feature = "c3-mini"))]
-            let (in_hid_w, in_out_w, in_res_w) = (fp32_4out, fp32_4out, fp32_4out);
+            let (in_hid_w, in_res_w) = (fp32_4out, fp32_4out);
             io_mat_bias(w, OFF_IN_HID_W, OFF_IN_HID_B, in_hid_w, IN_WIDTH, FF, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF], false);
             silu_inplace(&mut s.ff_hid[..ch * FF]);
-            io_mat_bias(w, OFF_IN_OUT_W, OFF_IN_OUT_B, in_out_w, FF, D, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D], false);
+            if IO_INNER_Q8 {
+                s.qt.prepare(FF, &s.ff_hid[..ch * FF], ch);
+                q8_mat_prepared::<FF>(w, OFF_IN_OUT_W, D, &s.qt, ch, &mut row_st[dst_off..dst_off + ch * D]);
+                add_bias_bytes(&mut row_st[dst_off..dst_off + ch * D], ch, D, w, OFF_IN_OUT_B);
+            } else {
+                fp16_mat_bias(w, OFF_IN_OUT_W, OFF_IN_OUT_B, FF, D, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D], false);
+            }
             io_mat_bias(w, OFF_IN_RES_W, OFF_IN_RES_B, in_res_w, IN_WIDTH, D, &patches[..ch * IN_WIDTH], ch, &mut row_st[dst_off..dst_off + ch * D], true);
             f_base += ch;
         }
@@ -2884,7 +2890,13 @@ fn run_front_stage_inner(
             }
             fp16_mat_bias(w, OFF_FRAME_HID_W, OFF_FRAME_HID_B, FRAME_IN, FF, &f_in, 1, &mut s.ff_hid[..FF], false);
             silu_inplace(&mut s.ff_hid[..FF]);
-            fp16_mat_bias(w, OFF_FRAME_OUT_W, OFF_FRAME_OUT_B, FF, D, &s.ff_hid[..FF], 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D], false);
+            if IO_INNER_Q8 {
+                s.qt.prepare(FF, &s.ff_hid[..FF], 1);
+                q8_mat_prepared::<FF>(w, OFF_FRAME_OUT_W, D, &s.qt, 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D]);
+                add_bias_bytes(&mut row_st[frame_slot * D..(frame_slot + 1) * D], 1, D, w, OFF_FRAME_OUT_B);
+            } else {
+                fp16_mat_bias(w, OFF_FRAME_OUT_W, OFF_FRAME_OUT_B, FF, D, &s.ff_hid[..FF], 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D], false);
+            }
             fp16_mat_bias(w, OFF_FRAME_RES_W, OFF_FRAME_RES_B, FRAME_IN, D, &f_in, 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D], true);
         }
     }
@@ -2950,14 +2962,19 @@ fn run_back_stage(
             let ch = (f - pt).min(TILE);
             let fn_slice = &s.v[f_norm_off + pt * D..f_norm_off + (pt + ch) * D];
             #[cfg(feature = "c3-mini")]
-            let (out_hid_w, out_out_w, out_res_w) = (
-                &fp32_4out[FP32_OUT_HID..],
+            let (out_out_w, out_res_w) = (
                 &fp32_4out[FP32_OUT_OUT + row_off * FF..],
                 &fp32_4out[FP32_OUT_RES + row_off * D..],
             );
             #[cfg(not(feature = "c3-mini"))]
-            let (out_hid_w, out_out_w, out_res_w) = (fp32_4out, fp32_4out, fp32_4out);
-            io_mat_bias(w, OFF_OUT_HID_W, OFF_OUT_HID_B, out_hid_w, D, FF, fn_slice, ch, &mut s.ff_hid[..ch * FF], false);
+            let (out_out_w, out_res_w) = (fp32_4out, fp32_4out);
+            if IO_INNER_Q8 {
+                s.qt.prepare(D, fn_slice, ch);
+                q8_mat_prepared::<D>(w, OFF_OUT_HID_W, FF, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
+                add_bias_bytes(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_OUT_HID_B);
+            } else {
+                fp16_mat_bias(w, OFF_OUT_HID_W, OFF_OUT_HID_B, D, FF, fn_slice, ch, &mut s.ff_hid[..ch * FF], false);
+            }
             silu_inplace(&mut s.ff_hid[..ch * FF]);
             io_mat_bias(
                 w,
@@ -3674,10 +3691,8 @@ pub extern "C" fn finish_weights() -> i32 {
             s.group_ov_vals = vec![0i16; NUM_LAYERS * D * D];
             s.group_ov_scales = vec![0.0f32; NUM_LAYERS * D * ng];
             s.fp32_4out_buf = vec![0.0f32; FP32_4OUT_TOTAL];
-            pack_fp16_to_fp32_4out(&s.weights, OFF_IN_HID_W, FF, IN_WIDTH, &mut s.fp32_4out_buf[FP32_IN_HID..FP32_IN_OUT]);
-            pack_fp16_to_fp32_4out(&s.weights, OFF_IN_OUT_W, D, FF, &mut s.fp32_4out_buf[FP32_IN_OUT..FP32_IN_RES]);
-            pack_fp16_to_fp32_4out(&s.weights, OFF_IN_RES_W, D, IN_WIDTH, &mut s.fp32_4out_buf[FP32_IN_RES..FP32_OUT_HID]);
-            pack_fp16_to_fp32_4out(&s.weights, OFF_OUT_HID_W, FF, D, &mut s.fp32_4out_buf[FP32_OUT_HID..FP32_OUT_OUT]);
+            pack_fp16_to_fp32_4out(&s.weights, OFF_IN_HID_W, FF, IN_WIDTH, &mut s.fp32_4out_buf[FP32_IN_HID..FP32_IN_RES]);
+            pack_fp16_to_fp32_4out(&s.weights, OFF_IN_RES_W, D, IN_WIDTH, &mut s.fp32_4out_buf[FP32_IN_RES..FP32_OUT_OUT]);
             pack_fp16_to_fp32_4out(&s.weights, OFF_OUT_OUT_W, OUT_WIDTH, FF, &mut s.fp32_4out_buf[FP32_OUT_OUT..FP32_OUT_RES]);
             pack_fp16_to_fp32_4out(&s.weights, OFF_OUT_RES_W, OUT_WIDTH, D, &mut s.fp32_4out_buf[FP32_OUT_RES..FP32_4OUT_TOTAL]);
             for li in 0..NUM_LAYERS {
