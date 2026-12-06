@@ -20,14 +20,14 @@ fi
 build_target() {
   local feat="$1"
   local out="$2"
-  RUSTFLAGS='-C target-feature=+simd128 -C link-arg=-zstack-size=65536' \
+  RUSTFLAGS='-C target-feature=+simd128,+relaxed-simd -C link-arg=-zstack-size=65536' \
     cargo build --locked --manifest-path engine/Cargo.toml \
     --target wasm32-unknown-unknown --release \
     --no-default-features --features "$feat"
   cp engine/target/wasm32-unknown-unknown/release/chronos_edge.wasm "worker/generated/${out}"
   if [[ -n "$WASM_OPT_BIN" && -x "$WASM_OPT_BIN" ]]; then
     "$WASM_OPT_BIN" -Os \
-      --enable-simd --enable-bulk-memory --enable-sign-ext \
+      --enable-simd --enable-relaxed-simd --enable-bulk-memory --enable-sign-ext \
       --enable-mutable-globals --enable-nontrapping-float-to-int \
       "worker/generated/${out}" -o "worker/generated/${out}.opt"
     mv "worker/generated/${out}.opt" "worker/generated/${out}"
