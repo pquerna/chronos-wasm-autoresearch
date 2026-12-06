@@ -2,8 +2,8 @@
 
 This repository ships two production Cloudflare Workers architectures sharing one unified Rust/WASM SIMD128 engine ([`engine/src/chronos3.rs`](../engine/src/chronos3.rs)) and Worker handler ([`worker/chronos3-handler.mjs`](../worker/chronos3-handler.mjs)):
 
-- **Architecture 1 (`wrangler.toml`):** Single all-in-one Worker running `amazon/chronos-3-mini` (46M, `55.76 MB` weights, `63.4 MB` peak WASM RAM) with R2 + optional Workers AI (`@cf/qwen/qwen3-embedding-0.6b`).
-- **Architecture 2 (`wrangler.small-back.toml` + `wrangler.small-front.toml`):** Two-Worker sharded pipeline running `amazon/chronos-3-small` (156M, `84.94 MB` + `84.39 MB` pure `Q8_G64` weights, `< 95.1 MB` peak RAM per isolate) connected via a private Cloudflare **Service Binding** (`CHRONOS_BACK`).
+- **Architecture 1 (`wrangler.toml`):** Single all-in-one Worker running `amazon/chronos-3-mini` (46M, `50.24 MB` weights, `137,462 B` `.wasm`, `79.36 MB` peak WASM RAM `< 96 MB` cap) with R2 + optional Workers AI (`@cf/qwen/qwen3-embedding-0.6b`).
+- **Architecture 2 (`wrangler.small-back.toml` + `wrangler.small-front.toml`):** Two-Worker sharded pipeline running `amazon/chronos-3-small` (156M, `84.94 MB` + `84.39 MB` pure `Q8_G64` weights, `94.63 MB` front / `94.18 MB` back peak RAM `< 96 MB` cap) connected via a private Cloudflare **Service Binding** (`CHRONOS_BACK`).
 
 Local `workerd.capnp` (Architecture 1 on `127.0.0.1:8787`) and `workerd-small.capnp` (Architecture 2 with real local Service Binding on `127.0.0.1:8791`) bind a local read-only disk service (`ARTIFACT_DISK`) for offline testing. Production configs bind a private Cloudflare R2 bucket as `ARTIFACTS` — one R2 read on isolate cold start, zero warm R2 reads per forecast.
 
@@ -69,9 +69,9 @@ Both `wrangler.toml` and `wrangler.small-front.toml` include `[ai] binding = "AI
 
 ---
 
-## Measured Live Cloudflare Edge Behavior
+## Measured Live Cloudflare Edge Behavior (`2026-12-05` Baseline Receipt)
 
-Verified live on Cloudflare Workers Paid (`limits.cpu_ms = 30000`) with single-object R2 BYOB streaming, Service Binding RPC, and live Workers AI (`@cf/qwen/qwen3-embedding-0.6b`):
+Verified live on Cloudflare Workers Paid (`limits.cpu_ms = 30000`) at the `9407a96` baseline with single-object R2 BYOB streaming, Service Binding RPC, and live Workers AI (`@cf/qwen/qwen3-embedding-0.6b`). For updated post-optimization local `workerd` latency (`23.0 ms` `512/64`, `394.4 ms` `8192/1024`), `.wasm` sizes (`134.2 KiB` raw / `49.6 KiB` gz), `50.24 MB` `c3-mini` artifact, and `79.36 MB` / `94.63 MB` / `94.18 MB` RAM measurements, see [`docs/results/2026-12-06-chronos-3-optimization.md`](results/2026-12-06-chronos-3-optimization.md).
 
 ### Architecture 1: `chronos-3-mini` (1 Worker, 46M)
 
@@ -91,4 +91,4 @@ Verified live on Cloudflare Workers Paid (`limits.cpu_ms = 30000`) with single-o
 - **Bit-exact parity vs local `workerd`:** **`0.0`** max abs diff; **`20/20`** consecutive warm soak OK (`0` OOMs).
 - **Live Workers AI failover steering:** **`-83.2%` MAE** (`56.14 → 9.44`; `485 ms` Workers AI RTT).
 
-See [`docs/results/2026-12-05-chronos-3-qualification.md`](results/2026-12-05-chronos-3-qualification.md) for full tables.
+See [`docs/results/2026-12-06-chronos-3-optimization.md`](results/2026-12-06-chronos-3-optimization.md) (post-optimization `workerd` benchmarks & qualification) and [`docs/results/2026-12-05-chronos-3-qualification.md`](results/2026-12-05-chronos-3-qualification.md) (`9407a96` live Cloudflare Edge receipt) for full tables.

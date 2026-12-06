@@ -1,7 +1,7 @@
 //! C3EDGE01: Specialized WebAssembly SIMD128 inference engine for Amazon Chronos-3.
 //!
 //! Compiles into three zero-generality targets via Cargo features:
-//!   - `c3-mini`        (variant 1): Full 46M all-in-one Worker (55.76 MB weights, ~63 MB WASM)
+//!   - `c3-mini`        (variant 1): Full 46M all-in-one Worker (50.24 MB weights, 79.36 MB peak WASM linear RAM, ~138 KB .wasm)
 //!   - `c3-small-front` (variant 2): 2-Worker 156M shard A — front/text + L0..6 (84.94 MB weights)
 //!   - `c3-small-back`  (variant 3): 2-Worker 156M shard B — L7..11 + output + agg (84.39 MB weights)
 //!
@@ -13,7 +13,7 @@
 
 #![allow(dead_code)]
 
-use std::{arch::wasm32::*, cell::RefCell};
+use std::{arch::wasm32::*, cell::UnsafeCell};
 
 #[cfg(feature = "c3-mini")]
 mod cfg {
@@ -25,8 +25,9 @@ mod cfg {
     pub const HAS_FRONT: bool = true;
     pub const HAS_BACK: bool = true;
     pub const IS_LAST_SHARD: bool = true;
-    pub const AGG_Q6: bool = false;
-    pub const EXPECTED_BYTES: usize = 55_756_872;
+    pub const AGG_Q6: bool = true;
+    pub const IO_INNER_Q8: bool = true;
+    pub const EXPECTED_BYTES: usize = 50_243_656;
 }
 
 #[cfg(all(feature = "c3-small-front", not(feature = "c3-mini")))]
@@ -40,6 +41,7 @@ mod cfg {
     pub const HAS_BACK: bool = false;
     pub const IS_LAST_SHARD: bool = false;
     pub const AGG_Q6: bool = false;
+    pub const IO_INNER_Q8: bool = false;
     pub const EXPECTED_BYTES: usize = 84_939_952;
 }
 
@@ -54,6 +56,7 @@ mod cfg {
     pub const HAS_BACK: bool = true;
     pub const IS_LAST_SHARD: bool = true;
     pub const AGG_Q6: bool = true;
+    pub const IO_INNER_Q8: bool = false;
     pub const EXPECTED_BYTES: usize = 84_390_056;
 }
 
@@ -82,6 +85,7 @@ const MAX_TARGET_HORIZON: usize = 1024; // n_targets * horizon <= 1024 (e.g. 1x1
 const MAX_ROW_TOKENS: usize = 768;
 const MAX_TOTAL_TEXT_VECS: usize = 96;
 const TILE: usize = 32;
+const SINGLE_PASS_QKV: bool = VARIANT_ID == 1;
 
 const LOGN_REF_TIME: f32 = 129.0;
 const LOGN_REF_GROUP: f32 = 16.0;
@@ -132,6 +136,9 @@ const fn q6_bytes(rows: usize, cols: usize) -> usize {
 const fn agg_q_bytes(rows: usize, cols: usize) -> usize {
     if AGG_Q6 { q6_bytes(rows, cols) } else { q8_bytes(rows, cols) }
 }
+const fn io_inner_bytes(rows: usize, cols: usize) -> usize {
+    if IO_INNER_Q8 { q8_bytes(rows, cols) } else { fp16_bytes(rows, cols) }
+}
 
 const OFF_HEADER: usize = 0;
 
@@ -139,13 +146,13 @@ const OFF_HEADER: usize = 0;
 const OFF_IN_HID_W: usize = OFF_HEADER + 16;
 const OFF_IN_HID_B: usize = OFF_IN_HID_W + fp16_bytes(FF, IN_WIDTH);
 const OFF_IN_OUT_W: usize = OFF_IN_HID_B + vec_bytes(FF);
-const OFF_IN_OUT_B: usize = OFF_IN_OUT_W + fp16_bytes(D, FF);
+const OFF_IN_OUT_B: usize = OFF_IN_OUT_W + io_inner_bytes(D, FF);
 const OFF_IN_RES_W: usize = OFF_IN_OUT_B + vec_bytes(D);
 const OFF_IN_RES_B: usize = OFF_IN_RES_W + fp16_bytes(D, IN_WIDTH);
 const OFF_FRAME_HID_W: usize = OFF_IN_RES_B + vec_bytes(D);
 const OFF_FRAME_HID_B: usize = OFF_FRAME_HID_W + fp16_bytes(FF, FRAME_IN);
 const OFF_FRAME_OUT_W: usize = OFF_FRAME_HID_B + vec_bytes(FF);
-const OFF_FRAME_OUT_B: usize = OFF_FRAME_OUT_W + fp16_bytes(D, FF);
+const OFF_FRAME_OUT_B: usize = OFF_FRAME_OUT_W + io_inner_bytes(D, FF);
 const OFF_FRAME_RES_W: usize = OFF_FRAME_OUT_B + vec_bytes(D);
 const OFF_FRAME_RES_B: usize = OFF_FRAME_RES_W + fp16_bytes(D, FRAME_IN);
 const OFF_TEXT_SENTINEL: usize = OFF_FRAME_RES_B + vec_bytes(D);
@@ -189,7 +196,7 @@ const OFF_BACK: usize = OFF_LAYERS + NUM_LAYERS * LAYER_STRIDE;
 // Back section offsets (valid when HAS_BACK)
 const OFF_FINAL_NORM: usize = OFF_BACK;
 const OFF_OUT_HID_W: usize = OFF_FINAL_NORM + vec_bytes(D);
-const OFF_OUT_HID_B: usize = OFF_OUT_HID_W + fp16_bytes(FF, D);
+const OFF_OUT_HID_B: usize = OFF_OUT_HID_W + io_inner_bytes(FF, D);
 const OFF_OUT_OUT_W: usize = OFF_OUT_HID_B + vec_bytes(FF);
 const OFF_OUT_OUT_B: usize = OFF_OUT_OUT_W + fp16_bytes(OUT_WIDTH, FF);
 const OFF_OUT_RES_W: usize = OFF_OUT_OUT_B + vec_bytes(OUT_WIDTH);
@@ -230,6 +237,21 @@ const TOTAL_BYTES: usize = if HAS_BACK { BACK_END } else { OFF_BACK };
 const _: () = assert!(TOTAL_BYTES == EXPECTED_BYTES);
 
 // --- Low-level IEEE-754 FP16 & SIMD helpers ---
+
+/// Fast predictable FP16 -> FP32 for finite non-NaN quantization group scales (inline, zero calls).
+#[inline(always)]
+fn f16_scale_to_f32(bits: u16) -> f32 {
+    if (bits & 0x7c00) != 0 {
+        let sign = (u32::from(bits) & 0x8000) << 16;
+        let body = (u32::from(bits & 0x7fff) << 13) + 0x3800_0000;
+        f32::from_bits(sign | body)
+    } else {
+        let sign = (u32::from(bits) & 0x8000) << 16;
+        let frac = u32::from(bits & 1023);
+        let val = (frac as f32) * (1.0 / 16_777_216.0);
+        if sign == 0 { val } else { -val }
+    }
+}
 
 #[inline(always)]
 fn f16_to_f32(bits: u16) -> f32 {
@@ -272,27 +294,37 @@ fn f32_to_f16(val: f32) -> u16 {
 }
 
 #[inline(always)]
+unsafe fn f16x4_vec_to_f32x4(h_u16: v128) -> v128 {
+    let h = u32x4_extend_low_u16x8(h_u16);
+    let sign = u32x4_shl(v128_and(h, u32x4_splat(0x8000)), 16);
+    let abs_h = v128_and(h, u32x4_splat(0x7fff));
+    let norm = u32x4_add(u32x4_shl(abs_h, 13), u32x4_splat(0x3800_0000));
+    let sub = f32x4_mul(
+        f32x4_convert_u32x4(abs_h),
+        f32x4_splat(1.0 / 16_777_216.0),
+    );
+    v128_or(sign, v128_bitselect(sub, norm, u32x4_lt(abs_h, u32x4_splat(0x0400))))
+}
+
+#[inline(always)]
 unsafe fn f16x4_load_to_f32x4(p: *const u8) -> v128 {
-    unsafe {
-        let h = u32x4_extend_low_u16x8(v128_load64_zero(p.cast()));
-        let sign = u32x4_shl(v128_and(h, u32x4_splat(0x8000)), 16);
-        let exp = u32x4_shr(v128_and(h, u32x4_splat(0x7c00)), 10);
-        let frac = v128_and(h, u32x4_splat(0x03ff));
-        let norm_bits = v128_or(
-            sign,
-            v128_or(
-                u32x4_shl(u32x4_add(exp, u32x4_splat(112)), 23),
-                u32x4_shl(frac, 13),
-            ),
-        );
-        let sub_mag = f32x4_mul(
-            f32x4_convert_u32x4(frac),
-            f32x4_splat(1.0 / 16_777_216.0),
-        );
-        let sub_bits = v128_or(sign, sub_mag);
-        let is_zero_exp = u32x4_eq(exp, u32x4_splat(0));
-        v128_bitselect(sub_bits, norm_bits, is_zero_exp)
-    }
+    unsafe { f16x4_vec_to_f32x4(v128_load64_zero(p.cast())) }
+}
+
+#[inline(always)]
+unsafe fn hsum4_f32x4(s0: v128, s1: v128, s2: v128, s3: v128) -> v128 {
+    let a01 = f32x4_add(
+        i32x4_shuffle::<0, 2, 4, 6>(s0, s1),
+        i32x4_shuffle::<1, 3, 5, 7>(s0, s1),
+    );
+    let a23 = f32x4_add(
+        i32x4_shuffle::<0, 2, 4, 6>(s2, s3),
+        i32x4_shuffle::<1, 3, 5, 7>(s2, s3),
+    );
+    f32x4_add(
+        i32x4_shuffle::<0, 2, 4, 6>(a01, a23),
+        i32x4_shuffle::<1, 3, 5, 7>(a01, a23),
+    )
 }
 
 #[inline(always)]
@@ -338,12 +370,88 @@ fn read_f32_le(w: &[u8], off: usize) -> f32 {
     f32::from_le_bytes(w[off..off + 4].try_into().unwrap())
 }
 
+/// Fast SIMD exp(x) for x <= 0: max rel error < 3e-7 on [-88, 0].
 #[inline(always)]
+fn fast_exp_neg_x4(x: v128) -> v128 {
+    let clamped = f32x4_max(x, f32x4_splat(-87.33654));
+    let log2e = f32x4_splat(1.442_695_040_888_963_4);
+    let n_f = f32x4_nearest(f32x4_mul(clamped, log2e));
+    let r = f32x4_sub(
+        f32x4_sub(clamped, f32x4_mul(n_f, f32x4_splat(0.693_359_375))),
+        f32x4_mul(n_f, f32x4_splat(-2.121_944_4e-4)),
+    );
+    let mut p = f32x4_splat(1.987_569_1e-4);
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.398_199_95e-3));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(8.333_452e-3));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(4.166_579_6e-2));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.666_666_6e-1));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(5.0e-1));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.0));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.0));
+    let ni = i32x4_trunc_sat_f32x4(n_f);
+    let pow2 = i32x4_shl(i32x4_add(ni, i32x4_splat(127)), 23);
+    let res = f32x4_mul(p, pow2);
+    v128_and(res, f32x4_gt(x, f32x4_splat(-87.33654)))
+}
+
+#[inline(always)]
+fn softplus_x4(x: v128) -> v128 {
+    let zero = f32x4_splat(0.0);
+    let abs_x = f32x4_abs(x);
+    let u = fast_exp_neg_x4(f32x4_neg(abs_x));
+    let z = f32x4_div(u, f32x4_add(f32x4_splat(2.0), u));
+    let z2 = f32x4_mul(z, z);
+    let mut p = f32x4_splat(1.0 / 11.0);
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0 / 9.0));
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0 / 7.0));
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0 / 5.0));
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0 / 3.0));
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0));
+    let ln1p_u = f32x4_mul(f32x4_mul(f32x4_splat(2.0), z), p);
+    f32x4_add(f32x4_max(x, zero), ln1p_u)
+}
+
+#[inline(never)]
 fn silu_inplace(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        let a = *v;
-        *v = a / (1.0 + (-a).exp());
+    let n = x.len();
+    let mut i = 0;
+    unsafe {
+        let xp = x.as_mut_ptr();
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        while i + 4 <= n {
+            let v = v128_load(xp.add(i).cast());
+            let abs_v = f32x4_abs(v);
+            let e = fast_exp_neg_x4(f32x4_neg(abs_v));
+            let num = v128_bitselect(f32x4_mul(v, e), v, f32x4_lt(v, zero));
+            let res = f32x4_div(num, f32x4_add(one, e));
+            v128_store(xp.add(i).cast(), res);
+            i += 4;
+        }
     }
+    while i < n {
+        let a = x[i];
+        x[i] = a / (1.0 + (-a).exp());
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn sinh_x4(x: v128) -> v128 {
+    let abs_x = f32x4_abs(x);
+    let sign_x = v128_and(x, i32x4_splat(i32::MIN));
+    let clamped = f32x4_min(abs_x, f32x4_splat(87.0));
+    let e_neg = fast_exp_neg_x4(f32x4_neg(clamped));
+    let exp_abs = f32x4_div(f32x4_splat(1.0), e_neg);
+    let large = f32x4_mul(f32x4_splat(0.5), f32x4_sub(exp_abs, e_neg));
+    let x2 = f32x4_mul(abs_x, abs_x);
+    let mut p = f32x4_splat(1.0 / 362_880.0);
+    p = f32x4_add(f32x4_mul(p, x2), f32x4_splat(1.0 / 5_040.0));
+    p = f32x4_add(f32x4_mul(p, x2), f32x4_splat(1.0 / 120.0));
+    p = f32x4_add(f32x4_mul(p, x2), f32x4_splat(1.0 / 6.0));
+    let small = f32x4_add(abs_x, f32x4_mul(f32x4_mul(abs_x, x2), p));
+    let mag = v128_bitselect(small, large, f32x4_lt(abs_x, f32x4_splat(0.5)));
+    v128_or(sign_x, mag)
 }
 
 #[inline(always)]
@@ -354,6 +462,146 @@ fn softplus(x: f32) -> f32 {
         x.exp()
     } else {
         x.exp().ln_1p()
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn q12_tile_quads_add<const IN: usize, const OUT: usize, const QUADS: usize>(
+    s_base: *const f32,
+    q_base: *const i16,
+    xp: *const i16,
+    x_scales: &[f32],
+    y: &mut [f32],
+) {
+    let ng = IN / 64;
+    for r in 0..OUT {
+        let mut acc = [f32x4_splat(0.0); QUADS];
+        unsafe {
+            let rs_ptr = s_base.add(r * ng);
+            let rq_ptr = q_base.add(r * IN);
+            for g in 0..ng {
+                let w_scale_v = f32x4_splat(*rs_ptr.add(g));
+                let gp = rq_ptr.add(g * 64);
+                let w0 = v128_load(gp.cast());
+                let w1 = v128_load(gp.add(8).cast());
+                let w2 = v128_load(gp.add(16).cast());
+                let w3 = v128_load(gp.add(24).cast());
+                let w4 = v128_load(gp.add(32).cast());
+                let w5 = v128_load(gp.add(40).cast());
+                let w6 = v128_load(gp.add(48).cast());
+                let w7 = v128_load(gp.add(56).cast());
+                let col_off = g * 64;
+                for qb in 0..QUADS {
+                    let bt = qb * 4;
+                    let s0 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(bt * IN + col_off));
+                    let s1 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add((bt + 1) * IN + col_off));
+                    let s2 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add((bt + 2) * IN + col_off));
+                    let s3 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add((bt + 3) * IN + col_off));
+                    acc[qb] = f32x4_add(
+                        acc[qb],
+                        f32x4_mul(
+                            hsum4_f32x4(
+                                f32x4_convert_i32x4(s0),
+                                f32x4_convert_i32x4(s1),
+                                f32x4_convert_i32x4(s2),
+                                f32x4_convert_i32x4(s3),
+                            ),
+                            w_scale_v,
+                        ),
+                    );
+                }
+            }
+            let yp = y.as_mut_ptr();
+            let xsp = x_scales.as_ptr();
+            for qb in 0..QUADS {
+                let bt = qb * 4;
+                let xs = v128_load(xsp.add(bt).cast());
+                let v = f32x4_mul(acc[qb], xs);
+                *yp.add(bt * OUT + r) += f32x4_extract_lane::<0>(v);
+                *yp.add((bt + 1) * OUT + r) += f32x4_extract_lane::<1>(v);
+                *yp.add((bt + 2) * OUT + r) += f32x4_extract_lane::<2>(v);
+                *yp.add((bt + 3) * OUT + r) += f32x4_extract_lane::<3>(v);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn q12_tile_tail_add(
+    s_base: *const f32,
+    q_base: *const i16,
+    xp: *const i16,
+    x_scales: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+    rem: usize,
+    y: &mut [f32],
+) {
+    let ng = in_dim >> 6;
+    for r in 0..out_dim {
+        let mut acc = [0.0f32; 3];
+        unsafe {
+            let rs_ptr = s_base.add(r * ng);
+            let rq_ptr = q_base.add(r * in_dim);
+            for g in 0..ng {
+                let w_scale = *rs_ptr.add(g);
+                let gp = rq_ptr.add(g * 64);
+                let w0 = v128_load(gp.cast());
+                let w1 = v128_load(gp.add(8).cast());
+                let w2 = v128_load(gp.add(16).cast());
+                let w3 = v128_load(gp.add(24).cast());
+                let w4 = v128_load(gp.add(32).cast());
+                let w5 = v128_load(gp.add(40).cast());
+                let w6 = v128_load(gp.add(48).cast());
+                let w7 = v128_load(gp.add(56).cast());
+                let col_off = g * 64;
+                for t in 0..rem {
+                    let s = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(t * in_dim + col_off));
+                    let sf = f32x4_convert_i32x4(s);
+                    let d = (f32x4_extract_lane::<0>(sf) + f32x4_extract_lane::<1>(sf))
+                        + (f32x4_extract_lane::<2>(sf) + f32x4_extract_lane::<3>(sf));
+                    acc[t] += d * w_scale;
+                }
+            }
+            let yp = y.as_mut_ptr();
+            let xsp = x_scales.as_ptr();
+            for t in 0..rem {
+                *yp.add(t * out_dim + r) += acc[t] * *xsp.add(t);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+#[inline(never)]
+fn q12_mat_add_prepared<const IN: usize, const OUT: usize>(
+    w_scales: &[f32],
+    w_vals: &[i16],
+    qt: &QuantTile,
+    n: usize,
+    y: &mut [f32],
+) {
+    let s_base = w_scales.as_ptr();
+    let q_base = w_vals.as_ptr();
+    let mut token = 0;
+    while token < n {
+        let rem = n - token;
+        let xp = qt.vals[token * IN..].as_ptr();
+        let x_scales = &qt.scales[token..];
+        let yp = &mut y[token * OUT..];
+        if rem >= 16 {
+            q12_tile_quads_add::<IN, OUT, 4>(s_base, q_base, xp, x_scales, yp);
+            token += 16;
+        } else if rem >= 8 {
+            q12_tile_quads_add::<IN, OUT, 2>(s_base, q_base, xp, x_scales, yp);
+            token += 8;
+        } else if rem >= 4 {
+            q12_tile_quads_add::<IN, OUT, 1>(s_base, q_base, xp, x_scales, yp);
+            token += 4;
+        } else {
+            q12_tile_tail_add(s_base, q_base, xp, x_scales, IN, OUT, rem, yp);
+            break;
+        }
     }
 }
 
@@ -378,7 +626,7 @@ fn add_slice(dst: &mut [f32], src: &[f32]) {
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn add_bias_bytes(y: &mut [f32], n_tokens: usize, out_dim: usize, w: &[u8], b_off: usize) {
     let b_ptr = w[b_off..b_off + out_dim * 4].as_ptr();
     for t in 0..n_tokens {
@@ -420,6 +668,7 @@ fn dot_simd<const N: usize>(a: *const f32, b: *const f32) -> f32 {
         + (f32x4_extract_lane::<2>(s) + f32x4_extract_lane::<3>(s))
 }
 
+#[inline(never)]
 fn rms_norm_rows<const N: usize>(w: &[u8], norm_off: usize, x: &[f32], n_rows: usize, y: &mut [f32]) {
     const { assert!(N % 16 == 0) };
     let gp = w[norm_off..norm_off + N * 4].as_ptr();
@@ -467,36 +716,32 @@ impl QuantTile {
         }
     }
 
-    fn prepare<const IN: usize>(&mut self, x: &[f32], n: usize) {
-        const { assert!(IN % 64 == 0 && IN <= FF) };
+    #[inline(never)]
+    fn prepare(&mut self, in_dim: usize, x: &[f32], n: usize) {
+        debug_assert!(in_dim % 64 == 0 && in_dim <= FF && x.len() >= n * in_dim);
         for t in 0..n {
-            let row = &x[t * IN..(t + 1) * IN];
-            let dst = &mut self.vals[t * IN..(t + 1) * IN];
             let mut m0 = f32x4_splat(0.0);
             let mut m1 = f32x4_splat(0.0);
             let mut m2 = f32x4_splat(0.0);
             let mut m3 = f32x4_splat(0.0);
             unsafe {
-                let rp = row.as_ptr();
-                for j in (0..IN).step_by(16) {
+                let rp = x.as_ptr().add(t * in_dim);
+                for j in (0..in_dim).step_by(16) {
                     m0 = f32x4_max(m0, f32x4_abs(v128_load(rp.add(j).cast())));
                     m1 = f32x4_max(m1, f32x4_abs(v128_load(rp.add(j + 4).cast())));
                     m2 = f32x4_max(m2, f32x4_abs(v128_load(rp.add(j + 8).cast())));
                     m3 = f32x4_max(m3, f32x4_abs(v128_load(rp.add(j + 12).cast())));
                 }
-            }
-            let mv = f32x4_max(f32x4_max(m0, m1), f32x4_max(m2, m3));
-            let max_abs = f32x4_extract_lane::<0>(mv)
-                .max(f32x4_extract_lane::<1>(mv))
-                .max(f32x4_extract_lane::<2>(mv))
-                .max(f32x4_extract_lane::<3>(mv));
-            let scale = max_abs / 32767.0;
-            self.scales[t] = scale;
-            let inv = f32x4_splat(if scale > 0.0 { scale.recip() } else { 0.0 });
-            unsafe {
-                let rp = row.as_ptr();
-                let dp = dst.as_mut_ptr();
-                for j in (0..IN).step_by(8) {
+                let mv = f32x4_max(f32x4_max(m0, m1), f32x4_max(m2, m3));
+                let max_abs = f32x4_extract_lane::<0>(mv)
+                    .max(f32x4_extract_lane::<1>(mv))
+                    .max(f32x4_extract_lane::<2>(mv))
+                    .max(f32x4_extract_lane::<3>(mv));
+                let scale = max_abs / 32767.0;
+                *self.scales.as_mut_ptr().add(t) = scale;
+                let inv = f32x4_splat(if scale > 0.0 { scale.recip() } else { 0.0 });
+                let dp = self.vals.as_mut_ptr().add(t * in_dim);
+                for j in (0..in_dim).step_by(8) {
                     let a = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(v128_load(rp.add(j).cast()), inv)));
                     let b = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(v128_load(rp.add(j + 4).cast()), inv)));
                     v128_store(dp.add(j).cast(), i16x8_narrow_i32x4(a, b));
@@ -506,107 +751,443 @@ impl QuantTile {
     }
 }
 
-/// On-the-fly FP16 matmul + bias for arbitrary IN (handles IN=11, 48, 512, 768, 2048, 3072).
-fn fp16_mat_bias<const IN: usize, const OUT: usize>(
+/// On-the-fly FP16 matmul + bias for arbitrary in_dim (handles IN=11, 48, 512, 768, 2048, 3072).
+#[inline(never)]
+fn fp16_mat_bias(
     w: &[u8],
     w_off: usize,
     b_off: usize,
+    in_dim: usize,
+    out_dim: usize,
     x: &[f32],
     n: usize,
     y: &mut [f32],
+    add: bool,
 ) {
-    let row_bytes = IN * 2;
-    let w_slice = &w[w_off..w_off + OUT * row_bytes];
-    let b_slice = &w[b_off..b_off + OUT * 4];
-    if IN % 16 == 0 {
+    let row_bytes = in_dim * 2;
+    debug_assert!(w.len() >= w_off + out_dim * row_bytes && w.len() >= b_off + out_dim * 4);
+    debug_assert!(x.len() >= n * in_dim && y.len() >= n * out_dim);
+    let w_base = unsafe { w.as_ptr().add(w_off) };
+    let b_base = unsafe { w.as_ptr().add(b_off) };
+    if in_dim % 16 == 0 {
         let mut token = 0;
         while token < n {
             let rem = n - token;
-            let xp = x[token * IN..].as_ptr();
-            let yp = &mut y[token * OUT..];
-            if rem >= 8 {
-                fp16_tile_16::<IN, OUT, 8>(w_slice, b_slice, xp, yp);
-                token += 8;
-            } else if rem >= 4 {
-                fp16_tile_16::<IN, OUT, 4>(w_slice, b_slice, xp, yp);
-                token += 4;
-            } else {
-                match rem {
-                    1 => fp16_tile_16::<IN, OUT, 1>(w_slice, b_slice, xp, yp),
-                    2 => fp16_tile_16::<IN, OUT, 2>(w_slice, b_slice, xp, yp),
-                    _ => fp16_tile_16::<IN, OUT, 3>(w_slice, b_slice, xp, yp),
+            unsafe {
+                let xp = x.as_ptr().add(token * in_dim);
+                let yp = y.as_mut_ptr().add(token * out_dim);
+                if rem >= 16 {
+                    fp16_tile_quads::<4>(w_base, b_base, xp, in_dim, out_dim, yp, add);
+                    token += 16;
+                } else if rem >= 8 {
+                    fp16_tile_quads::<2>(w_base, b_base, xp, in_dim, out_dim, yp, add);
+                    token += 8;
+                } else if rem >= 4 {
+                    fp16_tile_quads::<1>(w_base, b_base, xp, in_dim, out_dim, yp, add);
+                    token += 4;
+                } else {
+                    match rem {
+                        1 => fp16_tile_16::<1>(w_base, b_base, xp, in_dim, out_dim, yp, add),
+                        2 => fp16_tile_16::<2>(w_base, b_base, xp, in_dim, out_dim, yp, add),
+                        _ => fp16_tile_16::<3>(w_base, b_base, xp, in_dim, out_dim, yp, add),
+                    }
+                    break;
                 }
-                break;
+            }
+        }
+    } else if in_dim == FRAME_IN {
+        for t in 0..n {
+            unsafe {
+                let xp = x.as_ptr().add(t * FRAME_IN);
+                let yp = y.as_mut_ptr().add(t * out_dim);
+                let x0 = v128_load(xp.cast());
+                let x1 = v128_load(xp.add(4).cast());
+                let x2 = f32x4(*xp.add(8), *xp.add(9), *xp.add(10), 0.0);
+                for r in 0..out_dim {
+                    let wp = w_base.add(r * 22);
+                    let w0 = f16x4_load_to_f32x4(wp);
+                    let w1 = f16x4_load_to_f32x4(wp.add(8));
+                    let h2_lo = v128_load32_zero(wp.add(16).cast());
+                    let h2_hi = u16::from_le_bytes(*(wp.add(20) as *const [u8; 2]));
+                    let w2 = f16x4_vec_to_f32x4(i16x8_replace_lane::<2>(h2_lo, h2_hi as i16));
+                    let sum_v = f32x4_add(
+                        f32x4_add(f32x4_mul(w0, x0), f32x4_mul(w1, x1)),
+                        f32x4_mul(w2, x2),
+                    );
+                    let dot = (f32x4_extract_lane::<0>(sum_v) + f32x4_extract_lane::<1>(sum_v))
+                        + (f32x4_extract_lane::<2>(sum_v) + f32x4_extract_lane::<3>(sum_v));
+                    let bias = f32::from_le_bytes(*(b_base.add(r * 4) as *const [u8; 4]));
+                    if add {
+                        *yp.add(r) += dot + bias;
+                    } else {
+                        *yp.add(r) = dot + bias;
+                    }
+                }
             }
         }
     } else {
-        // Tiny non-multiple-of-16 input (e.g. FrameToken IN=11, only 1 token/row)
         for t in 0..n {
-            let xr = &x[t * IN..(t + 1) * IN];
-            let yr = &mut y[t * OUT..(t + 1) * OUT];
-            for r in 0..OUT {
-                let mut sum = read_f32_le(w, b_off + r * 4);
-                let roff = w_off + r * row_bytes;
-                for j in 0..IN {
-                    let h = u16::from_le_bytes([w[roff + j * 2], w[roff + j * 2 + 1]]);
-                    sum += f16_to_f32(h) * xr[j];
+            unsafe {
+                let xp = x.as_ptr().add(t * in_dim);
+                let yp = y.as_mut_ptr().add(t * out_dim);
+                for r in 0..out_dim {
+                    let mut sum = f32::from_le_bytes(*(b_base.add(r * 4) as *const [u8; 4]));
+                    let wp = w_base.add(r * row_bytes);
+                    for j in 0..in_dim {
+                        let h = u16::from_le_bytes(*(wp.add(j * 2) as *const [u8; 2]));
+                        sum += f16_to_f32(h) * *xp.add(j);
+                    }
+                    if add {
+                        *yp.add(r) += sum;
+                    } else {
+                        *yp.add(r) = sum;
+                    }
                 }
-                yr[r] = sum;
             }
         }
     }
 }
 
-fn fp16_tile_16<const IN: usize, const OUT: usize, const TOKENS: usize>(
-    w_slice: &[u8],
-    b_slice: &[u8],
+#[inline(always)]
+unsafe fn dot16_fp16_f32(w0: v128, w1: v128, w2: v128, w3: v128, row: *const f32) -> v128 {
+    unsafe {
+        let p0 = f32x4_mul(w0, v128_load(row.cast()));
+        let p1 = f32x4_mul(w1, v128_load(row.add(4).cast()));
+        let p2 = f32x4_mul(w2, v128_load(row.add(8).cast()));
+        let p3 = f32x4_mul(w3, v128_load(row.add(12).cast()));
+        f32x4_add(f32x4_add(p0, p1), f32x4_add(p2, p3))
+    }
+}
+
+fn fp16_tile_quads<const QUADS: usize>(
+    w_base: *const u8,
+    b_base: *const u8,
     xp: *const f32,
-    y: &mut [f32],
+    in_dim: usize,
+    out_dim: usize,
+    yp: *mut f32,
+    add: bool,
 ) {
-    let row_bytes = IN * 2;
-    let w_base = w_slice.as_ptr();
-    let b_base = b_slice.as_ptr();
-    for r in 0..OUT {
+    let row_bytes = in_dim * 2;
+    for r in 0..out_dim {
+        unsafe {
+            let wp = w_base.add(r * row_bytes);
+            let mut acc = [f32x4_splat(0.0); QUADS];
+            for j in (0..in_dim).step_by(16) {
+                let w0 = f16x4_load_to_f32x4(wp.add(j * 2));
+                let w1 = f16x4_load_to_f32x4(wp.add((j + 4) * 2));
+                let w2 = f16x4_load_to_f32x4(wp.add((j + 8) * 2));
+                let w3 = f16x4_load_to_f32x4(wp.add((j + 12) * 2));
+                for qb in 0..QUADS {
+                    let bt = qb * 4;
+                    let s0 = dot16_fp16_f32(w0, w1, w2, w3, xp.add(bt * in_dim + j));
+                    let s1 = dot16_fp16_f32(w0, w1, w2, w3, xp.add((bt + 1) * in_dim + j));
+                    let s2 = dot16_fp16_f32(w0, w1, w2, w3, xp.add((bt + 2) * in_dim + j));
+                    let s3 = dot16_fp16_f32(w0, w1, w2, w3, xp.add((bt + 3) * in_dim + j));
+                    acc[qb] = f32x4_add(acc[qb], hsum4_f32x4(s0, s1, s2, s3));
+                }
+            }
+            let bias = f32x4_splat(f32::from_le_bytes(*(b_base.add(r * 4) as *const [u8; 4])));
+            if add {
+                for qb in 0..QUADS {
+                    let v = f32x4_add(acc[qb], bias);
+                    let bt = qb * 4;
+                    *yp.add(bt * out_dim + r) += f32x4_extract_lane::<0>(v);
+                    *yp.add((bt + 1) * out_dim + r) += f32x4_extract_lane::<1>(v);
+                    *yp.add((bt + 2) * out_dim + r) += f32x4_extract_lane::<2>(v);
+                    *yp.add((bt + 3) * out_dim + r) += f32x4_extract_lane::<3>(v);
+                }
+            } else {
+                for qb in 0..QUADS {
+                    let v = f32x4_add(acc[qb], bias);
+                    let bt = qb * 4;
+                    *yp.add(bt * out_dim + r) = f32x4_extract_lane::<0>(v);
+                    *yp.add((bt + 1) * out_dim + r) = f32x4_extract_lane::<1>(v);
+                    *yp.add((bt + 2) * out_dim + r) = f32x4_extract_lane::<2>(v);
+                    *yp.add((bt + 3) * out_dim + r) = f32x4_extract_lane::<3>(v);
+                }
+            }
+        }
+    }
+}
+
+fn fp16_tile_16<const TOKENS: usize>(
+    w_base: *const u8,
+    b_base: *const u8,
+    xp: *const f32,
+    in_dim: usize,
+    out_dim: usize,
+    yp: *mut f32,
+    add: bool,
+) {
+    let row_bytes = in_dim * 2;
+    for r in 0..out_dim {
         unsafe {
             let wp = w_base.add(r * row_bytes);
             let mut acc = [f32x4_splat(0.0); TOKENS];
-            for j in (0..IN).step_by(16) {
+            for j in (0..in_dim).step_by(16) {
                 let w0 = f16x4_load_to_f32x4(wp.add(j * 2));
                 let w1 = f16x4_load_to_f32x4(wp.add((j + 4) * 2));
                 let w2 = f16x4_load_to_f32x4(wp.add((j + 8) * 2));
                 let w3 = f16x4_load_to_f32x4(wp.add((j + 12) * 2));
                 for k in 0..TOKENS {
-                    let row = xp.add(k * IN + j);
-                    let p0 = f32x4_mul(w0, v128_load(row.cast()));
-                    let p1 = f32x4_mul(w1, v128_load(row.add(4).cast()));
-                    let p2 = f32x4_mul(w2, v128_load(row.add(8).cast()));
-                    let p3 = f32x4_mul(w3, v128_load(row.add(12).cast()));
-                    acc[k] = f32x4_add(acc[k], f32x4_add(f32x4_add(p0, p1), f32x4_add(p2, p3)));
+                    acc[k] = f32x4_add(acc[k], dot16_fp16_f32(w0, w1, w2, w3, xp.add(k * in_dim + j)));
                 }
             }
             let bias = f32::from_le_bytes(*(b_base.add(r * 4) as *const [u8; 4]));
-            for k in 0..TOKENS {
-                let s = acc[k];
-                let dot = (f32x4_extract_lane::<0>(s) + f32x4_extract_lane::<1>(s))
-                    + (f32x4_extract_lane::<2>(s) + f32x4_extract_lane::<3>(s));
-                y[k * OUT + r] = dot + bias;
+            if add {
+                for k in 0..TOKENS {
+                    let s = acc[k];
+                    let dot = (f32x4_extract_lane::<0>(s) + f32x4_extract_lane::<1>(s))
+                        + (f32x4_extract_lane::<2>(s) + f32x4_extract_lane::<3>(s));
+                    *yp.add(k * out_dim + r) += dot + bias;
+                }
+            } else {
+                for k in 0..TOKENS {
+                    let s = acc[k];
+                    let dot = (f32x4_extract_lane::<0>(s) + f32x4_extract_lane::<1>(s))
+                        + (f32x4_extract_lane::<2>(s) + f32x4_extract_lane::<3>(s));
+                    *yp.add(k * out_dim + r) = dot + bias;
+                }
             }
         }
     }
 }
 
-/// Q8_G64 matmul using 16-token SIMD tiling and zero-extract_lane 4x4 reductions.
-fn q8_mat_prepared<const IN: usize, const OUT: usize>(
+#[cfg(feature = "c3-mini")]
+const FP32_IN_HID: usize = 0;
+#[cfg(feature = "c3-mini")]
+const FP32_IN_RES: usize = FP32_IN_HID + FF * IN_WIDTH;
+#[cfg(feature = "c3-mini")]
+const FP32_OUT_OUT: usize = FP32_IN_RES + D * IN_WIDTH;
+#[cfg(feature = "c3-mini")]
+const FP32_OUT_RES: usize = FP32_OUT_OUT + OUT_WIDTH * FF;
+#[cfg(feature = "c3-mini")]
+const FP32_4OUT_TOTAL: usize = FP32_OUT_RES + OUT_WIDTH * D;
+
+#[cfg(feature = "c3-mini")]
+fn pack_fp16_to_fp32_4out(w: &[u8], w_off: usize, out_dim: usize, in_dim: usize, dst: &mut [f32]) {
+    debug_assert!(out_dim % 4 == 0 && in_dim % 4 == 0);
+    let src_ptr = w[w_off..w_off + out_dim * in_dim * 2].as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let row_bytes = in_dim * 2;
+    let mut rg = 0;
+    while rg < out_dim / 4 {
+        let r = rg * 4;
+        unsafe {
+            let p0 = src_ptr.add(r * row_bytes);
+            let p1 = src_ptr.add((r + 1) * row_bytes);
+            let p2 = src_ptr.add((r + 2) * row_bytes);
+            let p3 = src_ptr.add((r + 3) * row_bytes);
+            let out_base = dst_ptr.add(rg * in_dim * 4);
+            let mut j = 0;
+            while j < in_dim {
+                let a0 = f16x4_load_to_f32x4(p0.add(j * 2));
+                let a1 = f16x4_load_to_f32x4(p1.add(j * 2));
+                let a2 = f16x4_load_to_f32x4(p2.add(j * 2));
+                let a3 = f16x4_load_to_f32x4(p3.add(j * 2));
+                let t0 = i32x4_shuffle::<0, 4, 1, 5>(a0, a1);
+                let t1 = i32x4_shuffle::<2, 6, 3, 7>(a0, a1);
+                let t2 = i32x4_shuffle::<0, 4, 1, 5>(a2, a3);
+                let t3 = i32x4_shuffle::<2, 6, 3, 7>(a2, a3);
+                v128_store(out_base.add(j * 4).cast(), i32x4_shuffle::<0, 1, 4, 5>(t0, t2));
+                v128_store(out_base.add((j + 1) * 4).cast(), i32x4_shuffle::<2, 3, 6, 7>(t0, t2));
+                v128_store(out_base.add((j + 2) * 4).cast(), i32x4_shuffle::<0, 1, 4, 5>(t1, t3));
+                v128_store(out_base.add((j + 3) * 4).cast(), i32x4_shuffle::<2, 3, 6, 7>(t1, t3));
+                j += 4;
+            }
+        }
+        rg += 1;
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+#[inline(never)]
+fn f32_mat_bias_4out(
+    w_4out: &[f32],
+    b_ptr: *const u8,
+    in_dim: usize,
+    out_dim: usize,
+    x: &[f32],
+    n: usize,
+    y: &mut [f32],
+    add: bool,
+) {
+    let w_base = w_4out.as_ptr();
+    let mut token = 0;
+    while token < n {
+        let rem = n - token;
+        let xp = x[token * in_dim..].as_ptr();
+        let yp = y[token * out_dim..].as_mut_ptr();
+        if rem >= 8 {
+            f32_4out_tile::<8>(w_base, b_ptr, xp, in_dim, out_dim, yp, add);
+            token += 8;
+        } else if rem >= 4 {
+            f32_4out_tile::<4>(w_base, b_ptr, xp, in_dim, out_dim, yp, add);
+            token += 4;
+        } else {
+            f32_4out_tail(w_base, b_ptr, xp, in_dim, out_dim, rem, yp, add);
+            break;
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+#[inline(never)]
+fn f32_4out_tail(
+    w_base: *const f32,
+    b_ptr: *const u8,
+    xp: *const f32,
+    in_dim: usize,
+    out_dim: usize,
+    rem: usize,
+    yp: *mut f32,
+    add: bool,
+) {
+    let ng4 = out_dim >> 2;
+    let stride4 = in_dim * 4;
+    for rg in 0..ng4 {
+        let r = rg * 4;
+        unsafe {
+            let wp = w_base.add(rg * stride4);
+            let mut acc = [f32x4_splat(0.0); 3];
+            let mut j = 0;
+            while j + 4 <= in_dim {
+                let w0 = v128_load(wp.add(j * 4).cast());
+                let w1 = v128_load(wp.add((j + 1) * 4).cast());
+                let w2 = v128_load(wp.add((j + 2) * 4).cast());
+                let w3 = v128_load(wp.add((j + 3) * 4).cast());
+                for k in 0..rem {
+                    let xk = xp.add(k * in_dim + j);
+                    let mut a = f32x4_add(acc[k], f32x4_mul(w0, f32x4_splat(*xk)));
+                    a = f32x4_add(a, f32x4_mul(w1, f32x4_splat(*xk.add(1))));
+                    a = f32x4_add(a, f32x4_mul(w2, f32x4_splat(*xk.add(2))));
+                    acc[k] = f32x4_add(a, f32x4_mul(w3, f32x4_splat(*xk.add(3))));
+                }
+                j += 4;
+            }
+            while j < in_dim {
+                let w0 = v128_load(wp.add(j * 4).cast());
+                for k in 0..rem {
+                    acc[k] = f32x4_add(acc[k], f32x4_mul(w0, f32x4_splat(*xp.add(k * in_dim + j))));
+                }
+                j += 1;
+            }
+            let bias = v128_load(b_ptr.add(r * 4).cast());
+            if add {
+                for k in 0..rem {
+                    let dst = yp.add(k * out_dim + r);
+                    v128_store(dst.cast(), f32x4_add(v128_load(dst.cast()), f32x4_add(acc[k], bias)));
+                }
+            } else {
+                for k in 0..rem {
+                    v128_store(yp.add(k * out_dim + r).cast(), f32x4_add(acc[k], bias));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn f32_4out_tile<const TOKENS: usize>(
+    w_base: *const f32,
+    b_ptr: *const u8,
+    xp: *const f32,
+    in_dim: usize,
+    out_dim: usize,
+    yp: *mut f32,
+    add: bool,
+) {
+    let ng4 = out_dim >> 2;
+    let stride4 = in_dim * 4;
+    for rg in 0..ng4 {
+        let r = rg * 4;
+        unsafe {
+            let wp = w_base.add(rg * stride4);
+            let mut acc = [f32x4_splat(0.0); TOKENS];
+            let mut j = 0;
+            while j + 4 <= in_dim {
+                let w0 = v128_load(wp.add(j * 4).cast());
+                let w1 = v128_load(wp.add((j + 1) * 4).cast());
+                let w2 = v128_load(wp.add((j + 2) * 4).cast());
+                let w3 = v128_load(wp.add((j + 3) * 4).cast());
+                for k in 0..TOKENS {
+                    let xk = xp.add(k * in_dim + j);
+                    let mut a = f32x4_add(acc[k], f32x4_mul(w0, f32x4_splat(*xk)));
+                    a = f32x4_add(a, f32x4_mul(w1, f32x4_splat(*xk.add(1))));
+                    a = f32x4_add(a, f32x4_mul(w2, f32x4_splat(*xk.add(2))));
+                    acc[k] = f32x4_add(a, f32x4_mul(w3, f32x4_splat(*xk.add(3))));
+                }
+                j += 4;
+            }
+            while j < in_dim {
+                let w0 = v128_load(wp.add(j * 4).cast());
+                for k in 0..TOKENS {
+                    acc[k] = f32x4_add(acc[k], f32x4_mul(w0, f32x4_splat(*xp.add(k * in_dim + j))));
+                }
+                j += 1;
+            }
+            let bias = v128_load(b_ptr.add(r * 4).cast());
+            if add {
+                for k in 0..TOKENS {
+                    let dst = yp.add(k * out_dim + r);
+                    v128_store(dst.cast(), f32x4_add(v128_load(dst.cast()), f32x4_add(acc[k], bias)));
+                }
+            } else {
+                for k in 0..TOKENS {
+                    v128_store(yp.add(k * out_dim + r).cast(), f32x4_add(acc[k], bias));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+#[inline(always)]
+fn io_mat_bias(
+    w: &[u8],
+    _w_off: usize,
+    b_off: usize,
+    fp32_w: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+    x: &[f32],
+    n: usize,
+    y: &mut [f32],
+    add: bool,
+) {
+    f32_mat_bias_4out(fp32_w, w[b_off..b_off + out_dim * 4].as_ptr(), in_dim, out_dim, x, n, y, add);
+}
+
+#[cfg(not(feature = "c3-mini"))]
+#[inline(always)]
+fn io_mat_bias(
+    w: &[u8],
+    w_off: usize,
+    b_off: usize,
+    _fp32_w: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+    x: &[f32],
+    n: usize,
+    y: &mut [f32],
+    add: bool,
+) {
+    fp16_mat_bias(w, w_off, b_off, in_dim, out_dim, x, n, y, add);
+}
+#[inline(never)]
+fn q8_mat_prepared<const IN: usize>(
     w: &[u8],
     mat_off: usize,
+    out_dim: usize,
     qt: &QuantTile,
     n: usize,
     y: &mut [f32],
 ) {
     const { assert!(IN % 64 == 0) };
     let ng = IN / 64;
-    let scales_bytes = OUT * ng * 2;
-    let q_bytes = OUT * IN;
+    let scales_bytes = out_dim * ng * 2;
+    let q_bytes = out_dim * IN;
     let s_base = w[mat_off..mat_off + scales_bytes].as_ptr();
     let q_base = w[mat_off + scales_bytes..mat_off + scales_bytes + q_bytes].as_ptr();
 
@@ -615,45 +1196,40 @@ fn q8_mat_prepared<const IN: usize, const OUT: usize>(
         let rem = n - token;
         let xp = qt.vals[token * IN..].as_ptr();
         let x_scales = &qt.scales[token..];
-        let yp = &mut y[token * OUT..];
+        let yp = &mut y[token * out_dim..];
         if rem >= 16 {
-            q8_tile_quads::<IN, OUT, 4>(s_base, q_base, xp, x_scales, yp);
+            q8_tile_quads::<IN, 4>(s_base, q_base, xp, x_scales, out_dim, yp);
             token += 16;
         } else if rem >= 8 {
-            q8_tile_quads::<IN, OUT, 2>(s_base, q_base, xp, x_scales, yp);
+            q8_tile_quads::<IN, 2>(s_base, q_base, xp, x_scales, out_dim, yp);
             token += 8;
         } else if rem >= 4 {
-            q8_tile_quads::<IN, OUT, 1>(s_base, q_base, xp, x_scales, yp);
+            q8_tile_quads::<IN, 1>(s_base, q_base, xp, x_scales, out_dim, yp);
             token += 4;
         } else {
-            q8_tile_tail::<IN, OUT>(s_base, q_base, xp, x_scales, rem, yp);
+            q8_tile_tail(s_base, q_base, xp, x_scales, IN, out_dim, rem, yp);
             break;
         }
     }
 }
 
-fn q8_tile_quads<const IN: usize, const OUT: usize, const QUADS: usize>(
+fn q8_tile_quads<const IN: usize, const QUADS: usize>(
     s_base: *const u8,
     q_base: *const u8,
     xp: *const i16,
     x_scales: &[f32],
+    out_dim: usize,
     y: &mut [f32],
 ) {
     let ng = IN / 64;
-    let mut xs_vecs = [f32x4_splat(0.0); QUADS];
-    for qb in 0..QUADS {
-        unsafe {
-            xs_vecs[qb] = v128_load(x_scales.as_ptr().add(qb * 4).cast());
-        }
-    }
-    for r in 0..OUT {
+    for r in 0..out_dim {
         let mut acc = [f32x4_splat(0.0); QUADS];
         unsafe {
             let rs_ptr = s_base.add(r * ng * 2);
             let rq_ptr = q_base.add(r * IN);
             for g in 0..ng {
                 let sc_bits = u16::from_le_bytes(*(rs_ptr.add(g * 2) as *const [u8; 2]));
-                let w_scale_v = f32x4_splat(f16_to_f32(sc_bits));
+                let w_scale_v = f32x4_splat(f16_scale_to_f32(sc_bits));
                 let gp = rq_ptr.add(g * 64);
                 let q0 = v128_load(gp.cast());
                 let q1 = v128_load(gp.add(16).cast());
@@ -678,35 +1254,39 @@ fn q8_tile_quads<const IN: usize, const OUT: usize, const QUADS: usize>(
                     acc[qb] = f32x4_add(acc[qb], f32x4_mul(f32x4_convert_i32x4(dots), w_scale_v));
                 }
             }
+            let xsp = x_scales.as_ptr();
+            let yp = y.as_mut_ptr();
             for qb in 0..QUADS {
-                let v = f32x4_mul(acc[qb], xs_vecs[qb]);
+                let v = f32x4_mul(acc[qb], v128_load(xsp.add(qb * 4).cast()));
                 let bt = qb * 4;
-                y[bt * OUT + r] = f32x4_extract_lane::<0>(v);
-                y[(bt + 1) * OUT + r] = f32x4_extract_lane::<1>(v);
-                y[(bt + 2) * OUT + r] = f32x4_extract_lane::<2>(v);
-                y[(bt + 3) * OUT + r] = f32x4_extract_lane::<3>(v);
+                *yp.add(bt * out_dim + r) = f32x4_extract_lane::<0>(v);
+                *yp.add((bt + 1) * out_dim + r) = f32x4_extract_lane::<1>(v);
+                *yp.add((bt + 2) * out_dim + r) = f32x4_extract_lane::<2>(v);
+                *yp.add((bt + 3) * out_dim + r) = f32x4_extract_lane::<3>(v);
             }
         }
     }
 }
 
-fn q8_tile_tail<const IN: usize, const OUT: usize>(
+fn q8_tile_tail(
     s_base: *const u8,
     q_base: *const u8,
     xp: *const i16,
     x_scales: &[f32],
+    in_dim: usize,
+    out_dim: usize,
     rem: usize,
     y: &mut [f32],
 ) {
-    let ng = IN / 64;
-    for r in 0..OUT {
+    let ng = in_dim >> 6;
+    for r in 0..out_dim {
         let mut acc = [0.0f32; 3];
         unsafe {
             let rs_ptr = s_base.add(r * ng * 2);
-            let rq_ptr = q_base.add(r * IN);
+            let rq_ptr = q_base.add(r * in_dim);
             for g in 0..ng {
                 let sc_bits = u16::from_le_bytes(*(rs_ptr.add(g * 2) as *const [u8; 2]));
-                let w_scale = f16_to_f32(sc_bits);
+                let w_scale = f16_scale_to_f32(sc_bits);
                 let gp = rq_ptr.add(g * 64);
                 let q0 = v128_load(gp.cast());
                 let q1 = v128_load(gp.add(16).cast());
@@ -722,177 +1302,198 @@ fn q8_tile_tail<const IN: usize, const OUT: usize>(
                 let w7 = i16x8_extend_high_i8x16(q3);
                 let col_off = g * 64;
                 for t in 0..rem {
-                    let s = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(t * IN + col_off));
+                    let s = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(t * in_dim + col_off));
                     let d = (i32x4_extract_lane::<0>(s) + i32x4_extract_lane::<1>(s))
                         + (i32x4_extract_lane::<2>(s) + i32x4_extract_lane::<3>(s));
                     acc[t] += (d as f32) * w_scale;
                 }
             }
-        }
-        for t in 0..rem {
-            y[t * OUT + r] = acc[t] * x_scales[t];
+            let yp = y.as_mut_ptr();
+            let xsp = x_scales.as_ptr();
+            for t in 0..rem {
+                *yp.add(t * out_dim + r) = acc[t] * *xsp.add(t);
+            }
         }
     }
 }
 
-/// Split-plane Q6_G64 matmul (used for small-back AggregationHead to stay <96 MB).
-fn q6_mat_prepared<const IN: usize, const OUT: usize>(
+/// Split-plane Q6_G64 matmul using 16/8/4-token SIMD tiling.
+#[inline(never)]
+fn q6_mat_prepared(
     w: &[u8],
     mat_off: usize,
+    in_dim: usize,
+    out_dim: usize,
     qt: &QuantTile,
     n: usize,
     y: &mut [f32],
 ) {
-    const { assert!(IN % 64 == 0) };
-    let ng = IN / 64;
-    let scales_bytes = OUT * ng * 2;
-    let low4_bytes = OUT * (IN / 2);
-    let high2_bytes = OUT * (IN / 4);
-    let s_base = w[mat_off..mat_off + scales_bytes].as_ptr();
-    let l_base = w[mat_off + scales_bytes..mat_off + scales_bytes + low4_bytes].as_ptr();
-    let h_base = w[mat_off + scales_bytes + low4_bytes..mat_off + scales_bytes + low4_bytes + high2_bytes].as_ptr();
-    let m0f = i8x16_splat(0x0f);
-    let m30 = i8x16_splat(0x30);
-    let bias = i8x16_splat(32);
+    debug_assert!(in_dim % 64 == 0 && y.len() >= n * out_dim);
+    let ng = in_dim >> 6;
+    let scales_bytes = out_dim * ng * 2;
+    let low4_bytes = out_dim * (in_dim >> 1);
+    let _high2_bytes = out_dim * (in_dim >> 2);
+    debug_assert!(w.len() >= mat_off + scales_bytes + low4_bytes + _high2_bytes);
+    let s_base = unsafe { w.as_ptr().add(mat_off) };
+    let l_base = unsafe { s_base.add(scales_bytes) };
+    let h_base = unsafe { l_base.add(low4_bytes) };
 
     let mut token = 0;
     while token < n {
         let rem = n - token;
-        let xp = qt.vals[token * IN..].as_ptr();
+        let xp = unsafe { qt.vals.as_ptr().add(token * in_dim) };
         let x_scales = &qt.scales[token..];
-        let yp = &mut y[token * OUT..];
-        if rem >= 4 {
-            let xs = unsafe { v128_load(x_scales.as_ptr().cast()) };
-            for r in 0..OUT {
-                let mut acc = f32x4_splat(0.0);
-                unsafe {
-                    let rs_ptr = s_base.add(r * ng * 2);
-                    let rl_ptr = l_base.add(r * (IN / 2));
-                    let rh_ptr = h_base.add(r * (IN / 4));
-                    for g in 0..ng {
-                        let sc_bits = u16::from_le_bytes(*(rs_ptr.add(g * 2) as *const [u8; 2]));
-                        let w_scale_v = f32x4_splat(f16_to_f32(sc_bits));
-                        let lp = rl_ptr.add(g * 32);
-                        let lo01 = v128_load(lp.cast());
-                        let lo23 = v128_load(lp.add(16).cast());
-                        let hi = v128_load(rh_ptr.add(g * 16).cast());
-                        let q0 = i8x16_sub(v128_or(v128_and(lo01, m0f), v128_and(i8x16_shl(hi, 4), m30)), bias);
-                        let q1 = i8x16_sub(v128_or(u8x16_shr(lo01, 4), v128_and(i8x16_shl(hi, 2), m30)), bias);
-                        let q2 = i8x16_sub(v128_or(v128_and(lo23, m0f), v128_and(hi, m30)), bias);
-                        let q3 = i8x16_sub(v128_or(u8x16_shr(lo23, 4), v128_and(u8x16_shr(hi, 2), m30)), bias);
-                        let w0 = i16x8_extend_low_i8x16(q0);
-                        let w1 = i16x8_extend_high_i8x16(q0);
-                        let w2 = i16x8_extend_low_i8x16(q1);
-                        let w3 = i16x8_extend_high_i8x16(q1);
-                        let w4 = i16x8_extend_low_i8x16(q2);
-                        let w5 = i16x8_extend_high_i8x16(q2);
-                        let w6 = i16x8_extend_low_i8x16(q3);
-                        let w7 = i16x8_extend_high_i8x16(q3);
-                        let col_off = g * 64;
-                        let s0 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(col_off));
-                        let s1 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(IN + col_off));
-                        let s2 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(2 * IN + col_off));
-                        let s3 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(3 * IN + col_off));
-                        acc = f32x4_add(acc, f32x4_mul(f32x4_convert_i32x4(hsum4_i32x4(s0, s1, s2, s3)), w_scale_v));
-                    }
-                    let v = f32x4_mul(acc, xs);
-                    yp[r] = f32x4_extract_lane::<0>(v);
-                    yp[OUT + r] = f32x4_extract_lane::<1>(v);
-                    yp[2 * OUT + r] = f32x4_extract_lane::<2>(v);
-                    yp[3 * OUT + r] = f32x4_extract_lane::<3>(v);
-                }
-            }
+        let yp = &mut y[token * out_dim..];
+        if rem >= 16 {
+            q6_tile_quads::<4>(s_base, l_base, h_base, xp, x_scales, in_dim, out_dim, yp);
+            token += 16;
+        } else if rem >= 8 {
+            q6_tile_quads::<2>(s_base, l_base, h_base, xp, x_scales, in_dim, out_dim, yp);
+            token += 8;
+        } else if rem >= 4 {
+            q6_tile_quads::<1>(s_base, l_base, h_base, xp, x_scales, in_dim, out_dim, yp);
             token += 4;
         } else {
-            for r in 0..OUT {
-                let mut acc = [0.0f32; 3];
-                unsafe {
-                    let rs_ptr = s_base.add(r * ng * 2);
-                    let rl_ptr = l_base.add(r * (IN / 2));
-                    let rh_ptr = h_base.add(r * (IN / 4));
-                    for g in 0..ng {
-                        let sc_bits = u16::from_le_bytes(*(rs_ptr.add(g * 2) as *const [u8; 2]));
-                        let w_scale = f16_to_f32(sc_bits);
-                        let lp = rl_ptr.add(g * 32);
-                        let lo01 = v128_load(lp.cast());
-                        let lo23 = v128_load(lp.add(16).cast());
-                        let hi = v128_load(rh_ptr.add(g * 16).cast());
-                        let q0 = i8x16_sub(v128_or(v128_and(lo01, m0f), v128_and(i8x16_shl(hi, 4), m30)), bias);
-                        let q1 = i8x16_sub(v128_or(u8x16_shr(lo01, 4), v128_and(i8x16_shl(hi, 2), m30)), bias);
-                        let q2 = i8x16_sub(v128_or(v128_and(lo23, m0f), v128_and(hi, m30)), bias);
-                        let q3 = i8x16_sub(v128_or(u8x16_shr(lo23, 4), v128_and(u8x16_shr(hi, 2), m30)), bias);
-                        let w0 = i16x8_extend_low_i8x16(q0);
-                        let w1 = i16x8_extend_high_i8x16(q0);
-                        let w2 = i16x8_extend_low_i8x16(q1);
-                        let w3 = i16x8_extend_high_i8x16(q1);
-                        let w4 = i16x8_extend_low_i8x16(q2);
-                        let w5 = i16x8_extend_high_i8x16(q2);
-                        let w6 = i16x8_extend_low_i8x16(q3);
-                        let w7 = i16x8_extend_high_i8x16(q3);
-                        let col_off = g * 64;
-                        for t in 0..rem {
-                            let s = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(t * IN + col_off));
-                            let d = (i32x4_extract_lane::<0>(s) + i32x4_extract_lane::<1>(s))
-                                + (i32x4_extract_lane::<2>(s) + i32x4_extract_lane::<3>(s));
-                            acc[t] += (d as f32) * w_scale;
-                        }
-                    }
-                }
-                for t in 0..rem {
-                    yp[t * OUT + r] = acc[t] * x_scales[t];
-                }
-            }
+            q6_tile_tail(s_base, l_base, h_base, xp, x_scales, in_dim, out_dim, rem, yp);
             break;
         }
     }
 }
 
+fn q6_tile_quads<const QUADS: usize>(
+    s_base: *const u8,
+    l_base: *const u8,
+    h_base: *const u8,
+    xp: *const i16,
+    x_scales: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+    y: &mut [f32],
+) {
+    let ng = in_dim >> 6;
+    let m0f = i8x16_splat(0x0f);
+    let m30 = i8x16_splat(0x30);
+    let bias = i8x16_splat(32);
+    let xsp = x_scales.as_ptr();
+    let yp = y.as_mut_ptr();
+    for r in 0..out_dim {
+        let mut acc = [f32x4_splat(0.0); QUADS];
+        unsafe {
+            let rs_ptr = s_base.add(r * ng * 2);
+            let rl_ptr = l_base.add(r * (in_dim >> 1));
+            let rh_ptr = h_base.add(r * (in_dim >> 2));
+            for g in 0..ng {
+                let sc_bits = u16::from_le_bytes(*(rs_ptr.add(g * 2) as *const [u8; 2]));
+                let w_scale_v = f32x4_splat(f16_scale_to_f32(sc_bits));
+                let lp = rl_ptr.add(g * 32);
+                let lo01 = v128_load(lp.cast());
+                let lo23 = v128_load(lp.add(16).cast());
+                let hi = v128_load(rh_ptr.add(g * 16).cast());
+                let q0 = i8x16_sub(v128_or(v128_and(lo01, m0f), v128_and(i8x16_shl(hi, 4), m30)), bias);
+                let q1 = i8x16_sub(v128_or(u8x16_shr(lo01, 4), v128_and(i8x16_shl(hi, 2), m30)), bias);
+                let q2 = i8x16_sub(v128_or(v128_and(lo23, m0f), v128_and(hi, m30)), bias);
+                let q3 = i8x16_sub(v128_or(u8x16_shr(lo23, 4), v128_and(u8x16_shr(hi, 2), m30)), bias);
+                let w0 = i16x8_extend_low_i8x16(q0);
+                let w1 = i16x8_extend_high_i8x16(q0);
+                let w2 = i16x8_extend_low_i8x16(q1);
+                let w3 = i16x8_extend_high_i8x16(q1);
+                let w4 = i16x8_extend_low_i8x16(q2);
+                let w5 = i16x8_extend_high_i8x16(q2);
+                let w6 = i16x8_extend_low_i8x16(q3);
+                let w7 = i16x8_extend_high_i8x16(q3);
+                let col_off = g * 64;
+                for qb in 0..QUADS {
+                    let bt = qb * 4;
+                    let s0 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(bt * in_dim + col_off));
+                    let s1 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add((bt + 1) * in_dim + col_off));
+                    let s2 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add((bt + 2) * in_dim + col_off));
+                    let s3 = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add((bt + 3) * in_dim + col_off));
+                    let dots = hsum4_i32x4(s0, s1, s2, s3);
+                    acc[qb] = f32x4_add(acc[qb], f32x4_mul(f32x4_convert_i32x4(dots), w_scale_v));
+                }
+            }
+            for qb in 0..QUADS {
+                let v = f32x4_mul(acc[qb], v128_load(xsp.add(qb * 4).cast()));
+                let bt = qb * 4;
+                *yp.add(bt * out_dim + r) = f32x4_extract_lane::<0>(v);
+                *yp.add((bt + 1) * out_dim + r) = f32x4_extract_lane::<1>(v);
+                *yp.add((bt + 2) * out_dim + r) = f32x4_extract_lane::<2>(v);
+                *yp.add((bt + 3) * out_dim + r) = f32x4_extract_lane::<3>(v);
+            }
+        }
+    }
+}
+
+fn q6_tile_tail(
+    s_base: *const u8,
+    l_base: *const u8,
+    h_base: *const u8,
+    xp: *const i16,
+    x_scales: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+    rem: usize,
+    y: &mut [f32],
+) {
+    let ng = in_dim >> 6;
+    let m0f = i8x16_splat(0x0f);
+    let m30 = i8x16_splat(0x30);
+    let bias = i8x16_splat(32);
+    let xsp = x_scales.as_ptr();
+    let yp = y.as_mut_ptr();
+    for r in 0..out_dim {
+        let mut acc = [0.0f32; 3];
+        unsafe {
+            let rs_ptr = s_base.add(r * ng * 2);
+            let rl_ptr = l_base.add(r * (in_dim >> 1));
+            let rh_ptr = h_base.add(r * (in_dim >> 2));
+            for g in 0..ng {
+                let sc_bits = u16::from_le_bytes(*(rs_ptr.add(g * 2) as *const [u8; 2]));
+                let w_scale = f16_scale_to_f32(sc_bits);
+                let lp = rl_ptr.add(g * 32);
+                let lo01 = v128_load(lp.cast());
+                let lo23 = v128_load(lp.add(16).cast());
+                let hi = v128_load(rh_ptr.add(g * 16).cast());
+                let q0 = i8x16_sub(v128_or(v128_and(lo01, m0f), v128_and(i8x16_shl(hi, 4), m30)), bias);
+                let q1 = i8x16_sub(v128_or(u8x16_shr(lo01, 4), v128_and(i8x16_shl(hi, 2), m30)), bias);
+                let q2 = i8x16_sub(v128_or(v128_and(lo23, m0f), v128_and(hi, m30)), bias);
+                let q3 = i8x16_sub(v128_or(u8x16_shr(lo23, 4), v128_and(u8x16_shr(hi, 2), m30)), bias);
+                let w0 = i16x8_extend_low_i8x16(q0);
+                let w1 = i16x8_extend_high_i8x16(q0);
+                let w2 = i16x8_extend_low_i8x16(q1);
+                let w3 = i16x8_extend_high_i8x16(q1);
+                let w4 = i16x8_extend_low_i8x16(q2);
+                let w5 = i16x8_extend_high_i8x16(q2);
+                let w6 = i16x8_extend_low_i8x16(q3);
+                let w7 = i16x8_extend_high_i8x16(q3);
+                let col_off = g * 64;
+                for t in 0..rem {
+                    let s = dot64_i16x8(w0, w1, w2, w3, w4, w5, w6, w7, xp.add(t * in_dim + col_off));
+                    let d = (i32x4_extract_lane::<0>(s) + i32x4_extract_lane::<1>(s))
+                        + (i32x4_extract_lane::<2>(s) + i32x4_extract_lane::<3>(s));
+                    acc[t] += (d as f32) * w_scale;
+                }
+            }
+            for t in 0..rem {
+                *yp.add(t * out_dim + r) = acc[t] * *xsp.add(t);
+            }
+        }
+    }
+}
+
 #[inline(always)]
-fn agg_q_mat_prepared<const IN: usize, const OUT: usize>(
+fn agg_q_mat_prepared<const IN: usize>(
     w: &[u8],
     mat_off: usize,
+    out_dim: usize,
     qt: &QuantTile,
     n: usize,
     y: &mut [f32],
 ) {
     if AGG_Q6 {
-        q6_mat_prepared::<IN, OUT>(w, mat_off, qt, n, y);
+        q6_mat_prepared(w, mat_off, IN, out_dim, qt, n, y);
     } else {
-        q8_mat_prepared::<IN, OUT>(w, mat_off, qt, n, y);
-    }
-}
-
-fn q8_tiled<const IN: usize, const OUT: usize>(
-    w: &[u8],
-    mat_off: usize,
-    x: &[f32],
-    n: usize,
-    y: &mut [f32],
-    qt: &mut QuantTile,
-) {
-    let mut t = 0;
-    while t < n {
-        let chunk = (n - t).min(TILE);
-        qt.prepare::<IN>(&x[t * IN..(t + chunk) * IN], chunk);
-        q8_mat_prepared::<IN, OUT>(w, mat_off, qt, chunk, &mut y[t * OUT..(t + chunk) * OUT]);
-        t += chunk;
-    }
-}
-
-fn agg_q_tiled<const IN: usize, const OUT: usize>(
-    w: &[u8],
-    mat_off: usize,
-    x: &[f32],
-    n: usize,
-    y: &mut [f32],
-    qt: &mut QuantTile,
-) {
-    let mut t = 0;
-    while t < n {
-        let chunk = (n - t).min(TILE);
-        qt.prepare::<IN>(&x[t * IN..(t + chunk) * IN], chunk);
-        agg_q_mat_prepared::<IN, OUT>(w, mat_off, qt, chunk, &mut y[t * OUT..(t + chunk) * OUT]);
-        t += chunk;
+        q8_mat_prepared::<IN>(w, mat_off, out_dim, qt, n, y);
     }
 }
 
@@ -906,10 +1507,29 @@ fn make_pair_speeds() -> [f32; HEAD_DIM / 2] {
     s
 }
 
-/// Apply Chronos-3 TimeRoPE in-place to one head (64 floats) at signed position `pos`.
-/// Only EVEN dim pairs (p = 0, 2, 4, ..., 30) are rotated; odd pairs are untouched!
+/// Apply precomputed (cos, sin) [HEAD_DIM/2] rotation to one head (64 floats) via 8 shuffle-free v128 ops.
 #[inline(always)]
-fn apply_time_rope_head(head: &mut [f32], pos: i32, speeds: &[f32; HEAD_DIM / 2]) {
+fn apply_rope_vecs(head: &mut [f32], cos_h: &[f32], sin_h: &[f32]) {
+    let half = HEAD_DIM / 2;
+    debug_assert!(head.len() >= HEAD_DIM && cos_h.len() >= half && sin_h.len() >= half);
+    unsafe {
+        let hp = head.as_mut_ptr();
+        let cp = cos_h.as_ptr();
+        let sp = sin_h.as_ptr();
+        for j in (0..half).step_by(4) {
+            let x1 = v128_load(hp.add(j).cast());
+            let x2 = v128_load(hp.add(j + half).cast());
+            let c = v128_load(cp.add(j).cast());
+            let s = v128_load(sp.add(j).cast());
+            v128_store(hp.add(j).cast(), f32x4_sub(f32x4_mul(x1, c), f32x4_mul(x2, s)));
+            v128_store(hp.add(j + half).cast(), f32x4_add(f32x4_mul(x2, c), f32x4_mul(x1, s)));
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_time_rope_head_fallback(head: &mut [f32], pos: i32, speeds: &[f32; HEAD_DIM / 2]) {
     let half = HEAD_DIM / 2;
     let pf = pos as f32;
     for p in (0..half).step_by(2) {
@@ -921,18 +1541,55 @@ fn apply_time_rope_head(head: &mut [f32], pos: i32, speeds: &[f32; HEAD_DIM / 2]
     }
 }
 
-/// Apply precomputed SeriesPhase (cos, sin) to one head (64 floats). Only ODD pairs rotate.
+/// Apply Chronos-3 TimeRoPE in-place across all `HEADS` of a `[D]` token vector at signed position `pos`.
+#[inline(never)]
+fn apply_time_rope_token(
+    tok: &mut [f32],
+    pos: i32,
+    rope_cos: &[f32],
+    rope_sin: &[f32],
+    speeds: &[f32; HEAD_DIM / 2],
+) {
+    let half = HEAD_DIM / 2;
+    let idx = pos + 1;
+    if idx >= 0 && (idx as usize) <= MAX_TOKENS {
+        let off = (idx as usize) * half;
+        let cos_h = &rope_cos[off..off + half];
+        let sin_h = &rope_sin[off..off + half];
+        for h in 0..HEADS {
+            apply_rope_vecs(&mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], cos_h, sin_h);
+        }
+    } else {
+        for h in 0..HEADS {
+            apply_time_rope_head_fallback(&mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], pos, speeds);
+        }
+    }
+}
+
+/// Apply Chronos-3 TimeRoPE in-place to one head (64 floats) at signed position `pos`.
+/// Only EVEN dim pairs (p = 0, 2, 4, ..., 30) are rotated; odd pairs hold (1.0, 0.0) in the table.
+#[inline(always)]
+fn apply_time_rope_head(
+    head: &mut [f32],
+    pos: i32,
+    rope_cos: &[f32],
+    rope_sin: &[f32],
+    speeds: &[f32; HEAD_DIM / 2],
+) {
+    let half = HEAD_DIM / 2;
+    let idx = pos + 1;
+    if idx >= 0 && (idx as usize) <= MAX_TOKENS {
+        let off = (idx as usize) * half;
+        apply_rope_vecs(head, &rope_cos[off..off + half], &rope_sin[off..off + half]);
+    } else {
+        apply_time_rope_head_fallback(head, pos, speeds);
+    }
+}
+
+/// Apply precomputed SeriesPhase (cos, sin) to one head (64 floats). Only ODD pairs rotate; even lanes hold (1.0, 0.0).
 #[inline(always)]
 fn apply_series_phase_head(head: &mut [f32], cos_h: &[f32], sin_h: &[f32]) {
-    let half = HEAD_DIM / 2;
-    for p in (1..half).step_by(2) {
-        let c = cos_h[p];
-        let s = sin_h[p];
-        let x1 = head[p];
-        let x2 = head[p + half];
-        head[p] = x1 * c - x2 * s;
-        head[p + half] = x2 * c + x1 * s;
-    }
+    apply_rope_vecs(head, cos_h, sin_h);
 }
 
 /// Compute SeriesPhase angles [n_rows, HEADS, 32] (cos & sin) from `source` [n_rows, total_tokens, D].
@@ -1003,69 +1660,235 @@ fn compute_series_phase(
     }
 }
 
-/// Multi-head SDPA over `nq` queries (`q` [nq, D]) attending to `nk` keys/values (`k, v` [nk, D]),
-/// scale = 1.0, writing output to `out` [nq, D].
-fn sdpa_heads(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
+/// 4-query dot product against a single 64-float key vector (4x less K bandwidth).
+#[inline(always)]
+unsafe fn dot4_head64(
+    q0: *const f32,
+    q1: *const f32,
+    q2: *const f32,
+    q3: *const f32,
+    kp: *const f32,
+) -> (f32, f32, f32, f32) {
+    unsafe {
+        let mut a0 = f32x4_splat(0.0);
+        let mut a1 = f32x4_splat(0.0);
+        let mut a2 = f32x4_splat(0.0);
+        let mut a3 = f32x4_splat(0.0);
+        for j in (0..HEAD_DIM).step_by(4) {
+            let kv = v128_load(kp.add(j).cast());
+            a0 = f32x4_add(a0, f32x4_mul(v128_load(q0.add(j).cast()), kv));
+            a1 = f32x4_add(a1, f32x4_mul(v128_load(q1.add(j).cast()), kv));
+            a2 = f32x4_add(a2, f32x4_mul(v128_load(q2.add(j).cast()), kv));
+            a3 = f32x4_add(a3, f32x4_mul(v128_load(q3.add(j).cast()), kv));
+        }
+        let t01 = f32x4_add(
+            i32x4_shuffle::<0, 2, 4, 6>(a0, a1),
+            i32x4_shuffle::<1, 3, 5, 7>(a0, a1),
+        );
+        let t23 = f32x4_add(
+            i32x4_shuffle::<0, 2, 4, 6>(a2, a3),
+            i32x4_shuffle::<1, 3, 5, 7>(a2, a3),
+        );
+        let res = f32x4_add(
+            i32x4_shuffle::<0, 2, 4, 6>(t01, t23),
+            i32x4_shuffle::<1, 3, 5, 7>(t01, t23),
+        );
+        (
+            f32x4_extract_lane::<0>(res),
+            f32x4_extract_lane::<1>(res),
+            f32x4_extract_lane::<2>(res),
+            f32x4_extract_lane::<3>(res),
+        )
+    }
+}
+
+/// Zero-spill softmax + V accumulation for one query against n_active compact keys.
+/// Splits 64-float head into two 32-float halves (8 XMM accumulators each -> zero register spills).
+#[inline(never)]
+fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: *const f32, dst: *mut f32) {
+    let vmax = f32x4_splat(max_s);
+    let mut sum_v = f32x4_splat(0.0);
+    let n4 = n_active & !3;
+    unsafe {
+        let sp = scores.as_mut_ptr();
+        for k in (0..n4).step_by(4) {
+            let s = f32x4_sub(v128_load(sp.add(k).cast()), vmax);
+            let e = fast_exp_neg_x4(s);
+            v128_store(sp.add(k).cast(), e);
+            sum_v = f32x4_add(sum_v, e);
+        }
+    }
+    let mut sum = (f32x4_extract_lane::<0>(sum_v) + f32x4_extract_lane::<1>(sum_v))
+        + (f32x4_extract_lane::<2>(sum_v) + f32x4_extract_lane::<3>(sum_v));
+    for k in n4..n_active {
+        let e = (scores[k] - max_s).exp();
+        scores[k] = e;
+        sum += e;
+    }
+    let inv = if sum > 0.0 { sum.recip() } else { 0.0 };
+
+    let mut lo = [f32x4_splat(0.0); 8];
+    let mut hi = [f32x4_splat(0.0); 8];
+    unsafe {
+        let mut k0 = 0;
+        while k0 < n_active {
+            let k1 = (k0 + 64).min(n_active);
+            for k in k0..k1 {
+                let prob = scores[k] * inv;
+                if prob == 0.0 {
+                    continue;
+                }
+                let p_vec = f32x4_splat(prob);
+                let vk = v_base.add(k * HEAD_DIM);
+                lo[0] = f32x4_add(lo[0], f32x4_mul(p_vec, v128_load(vk.cast())));
+                lo[1] = f32x4_add(lo[1], f32x4_mul(p_vec, v128_load(vk.add(4).cast())));
+                lo[2] = f32x4_add(lo[2], f32x4_mul(p_vec, v128_load(vk.add(8).cast())));
+                lo[3] = f32x4_add(lo[3], f32x4_mul(p_vec, v128_load(vk.add(12).cast())));
+                lo[4] = f32x4_add(lo[4], f32x4_mul(p_vec, v128_load(vk.add(16).cast())));
+                lo[5] = f32x4_add(lo[5], f32x4_mul(p_vec, v128_load(vk.add(20).cast())));
+                lo[6] = f32x4_add(lo[6], f32x4_mul(p_vec, v128_load(vk.add(24).cast())));
+                lo[7] = f32x4_add(lo[7], f32x4_mul(p_vec, v128_load(vk.add(28).cast())));
+            }
+            for k in k0..k1 {
+                let prob = scores[k] * inv;
+                if prob == 0.0 {
+                    continue;
+                }
+                let p_vec = f32x4_splat(prob);
+                let vk = v_base.add(k * HEAD_DIM + 32);
+                hi[0] = f32x4_add(hi[0], f32x4_mul(p_vec, v128_load(vk.cast())));
+                hi[1] = f32x4_add(hi[1], f32x4_mul(p_vec, v128_load(vk.add(4).cast())));
+                hi[2] = f32x4_add(hi[2], f32x4_mul(p_vec, v128_load(vk.add(8).cast())));
+                hi[3] = f32x4_add(hi[3], f32x4_mul(p_vec, v128_load(vk.add(12).cast())));
+                hi[4] = f32x4_add(hi[4], f32x4_mul(p_vec, v128_load(vk.add(16).cast())));
+                hi[5] = f32x4_add(hi[5], f32x4_mul(p_vec, v128_load(vk.add(20).cast())));
+                hi[6] = f32x4_add(hi[6], f32x4_mul(p_vec, v128_load(vk.add(24).cast())));
+                hi[7] = f32x4_add(hi[7], f32x4_mul(p_vec, v128_load(vk.add(28).cast())));
+            }
+            k0 = k1;
+        }
+        for i in 0..8 {
+            v128_store(dst.add(i * 4).cast(), lo[i]);
+        }
+        for i in 0..8 {
+            v128_store(dst.add(32 + i * 4).cast(), hi[i]);
+        }
+    }
+}
+
+/// Multi-head in-place SDPA over `nq` token-major queries (`q_inout` [nq, D]) attending to `n_active`
+/// compacted head-major keys/values (`k_heads, v_heads` [HEADS, n_active, HEAD_DIM]), scale = 1.0.
+#[inline(never)]
+fn sdpa_heads_hm_inplace(
+    q_inout: &mut [f32],
+    k_heads: &[f32],
+    v_heads: &[f32],
     nq: usize,
-    nk: usize,
-    key_mask: &[u8],
-    out: &mut [f32],
+    n_active: usize,
     scores: &mut [f32],
 ) {
-    out[..nq * D].fill(0.0);
+    if n_active == 0 {
+        q_inout[..nq * D].fill(0.0);
+        return;
+    }
+    let head_stride = n_active * HEAD_DIM;
     for h in 0..HEADS {
+        let k_base = k_heads[h * head_stride..].as_ptr();
+        let v_base = v_heads[h * head_stride..].as_ptr();
         let h_off = h * HEAD_DIM;
-        for qi in 0..nq {
-            let qp = q[qi * D + h_off..].as_ptr();
+        let mut qi = 0;
+        while qi + 4 <= nq {
+            let q0 = q_inout[qi * D + h_off..].as_ptr();
+            let q1 = q_inout[(qi + 1) * D + h_off..].as_ptr();
+            let q2 = q_inout[(qi + 2) * D + h_off..].as_ptr();
+            let q3 = q_inout[(qi + 3) * D + h_off..].as_ptr();
+            let mut m0 = f32::NEG_INFINITY;
+            let mut m1 = f32::NEG_INFINITY;
+            let mut m2 = f32::NEG_INFINITY;
+            let mut m3 = f32::NEG_INFINITY;
+            for k in 0..n_active {
+                let (s0, s1, s2, s3) = unsafe { dot4_head64(q0, q1, q2, q3, k_base.add(k * HEAD_DIM)) };
+                scores[k] = s0;
+                scores[MAX_TOKENS + k] = s1;
+                scores[2 * MAX_TOKENS + k] = s2;
+                scores[3 * MAX_TOKENS + k] = s3;
+                if s0 > m0 { m0 = s0; }
+                if s1 > m1 { m1 = s1; }
+                if s2 > m2 { m2 = s2; }
+                if s3 > m3 { m3 = s3; }
+            }
+            softmax_and_accum_v(&mut scores[0..MAX_TOKENS], m0, n_active, v_base, q_inout[qi * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[MAX_TOKENS..2 * MAX_TOKENS], m1, n_active, v_base, q_inout[(qi + 1) * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[2 * MAX_TOKENS..3 * MAX_TOKENS], m2, n_active, v_base, q_inout[(qi + 2) * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[3 * MAX_TOKENS..4 * MAX_TOKENS], m3, n_active, v_base, q_inout[(qi + 3) * D + h_off..].as_mut_ptr());
+            qi += 4;
+        }
+        while qi < nq {
+            let qp = q_inout[qi * D + h_off..].as_ptr();
             let mut max_s = f32::NEG_INFINITY;
-            for ki in 0..nk {
-                if key_mask[ki] == 0 {
-                    scores[ki] = f32::NEG_INFINITY;
-                    continue;
-                }
-                let kp = k[ki * D + h_off..].as_ptr();
-                let sc = dot_simd::<HEAD_DIM>(qp, kp);
-                scores[ki] = sc;
-                if sc > max_s {
-                    max_s = sc;
-                }
+            for k in 0..n_active {
+                let sc = dot_simd::<HEAD_DIM>(qp, unsafe { k_base.add(k * HEAD_DIM) });
+                scores[k] = sc;
+                if sc > max_s { max_s = sc; }
             }
-            let mut sum = 0.0f32;
-            for ki in 0..nk {
-                if key_mask[ki] == 0 {
-                    scores[ki] = 0.0;
-                } else {
-                    let e = (scores[ki] - max_s).exp();
-                    scores[ki] = e;
-                    sum += e;
-                }
-            }
-            let inv = if sum > 0.0 { sum.recip() } else { 0.0 };
-            let op = out[qi * D + h_off..].as_mut_ptr();
-            for ki in 0..nk {
-                let p = scores[ki] * inv;
-                if p == 0.0 {
-                    continue;
-                }
-                let pv = f32x4_splat(p);
-                let vp = v[ki * D + h_off..].as_ptr();
-                unsafe {
-                    for j in (0..HEAD_DIM).step_by(4) {
-                        let ov = v128_load(op.add(j).cast());
-                        let vv = v128_load(vp.add(j).cast());
-                        v128_store(op.add(j).cast(), f32x4_add(ov, f32x4_mul(pv, vv)));
-                    }
-                }
-            }
+            softmax_and_accum_v(&mut scores[0..MAX_TOKENS], max_s, n_active, v_base, q_inout[qi * D + h_off..].as_mut_ptr());
+            qi += 1;
         }
     }
 }
 
 // --- FrameToken 11 features (exact match to text_layers.py) ---
 
+#[inline(always)]
+fn slice_min(s: &[f32]) -> f32 {
+    let mut m = s[0];
+    for &v in &s[1..] {
+        if v < m {
+            m = v;
+        }
+    }
+    m
+}
+
+fn select_nth_f32(arr: &mut [f32], k: usize) {
+    let mut lo = 0usize;
+    let mut hi = arr.len() - 1;
+    while hi - lo >= 16 {
+        let mid = lo + ((hi - lo) >> 1);
+        if arr[mid] < arr[lo] { arr.swap(lo, mid); }
+        if arr[hi] < arr[lo] { arr.swap(lo, hi); }
+        if arr[hi] < arr[mid] { arr.swap(mid, hi); }
+        let pivot = arr[mid];
+        let mut i = lo;
+        let mut j = hi;
+        loop {
+            while arr[i] < pivot { i += 1; }
+            while arr[j] > pivot { j -= 1; }
+            if i >= j {
+                break;
+            }
+            arr.swap(i, j);
+            i += 1;
+            j -= 1;
+        }
+        if k <= j {
+            hi = j;
+        } else {
+            lo = j + 1;
+        }
+    }
+    for i in (lo + 1)..=hi {
+        let x = arr[i];
+        let mut j = i;
+        while j > lo && arr[j - 1] > x {
+            arr[j] = arr[j - 1];
+            j -= 1;
+        }
+        arr[j] = x;
+    }
+}
+
+#[inline(never)]
 fn compute_frame_features(ctx: &[f32], loc: f32, raw_scale: f32, out: &mut [f32; FRAME_IN], sort_buf: &mut [f32]) {
     let degenerate = if raw_scale < 1e-3 { 1.0f32 } else { 0.0 };
     let scale = raw_scale.max(1e-3);
@@ -1100,15 +1923,35 @@ fn compute_frame_features(ctx: &[f32], loc: f32, raw_scale: f32, out: &mut [f32;
                 vsum += d * d;
             }
             let std = (vsum / (cnt as f64)).sqrt() as f32;
-            sort_buf[..cnt].sort_unstable_by(|a, b| a.total_cmp(b));
             let last = (cnt - 1) as f32;
-            let q = |p: f32| -> f32 {
-                let pos = p * last;
-                let lo = pos.floor() as usize;
-                let hi = (lo + 1).min(cnt - 1);
-                sort_buf[lo] + (sort_buf[hi] - sort_buf[lo]) * (pos - lo as f32)
+            let pos75 = 0.75f32 * last;
+            let lo75 = pos75.floor() as usize;
+            let hi75 = (lo75 + 1).min(cnt - 1);
+            select_nth_f32(&mut sort_buf[..cnt], lo75);
+            let v_lo75 = sort_buf[lo75];
+            let q75 = if hi75 > lo75 && pos75 != (lo75 as f32) {
+                let v_hi75 = slice_min(&sort_buf[lo75 + 1..cnt]);
+                v_lo75 + (v_hi75 - v_lo75) * (pos75 - lo75 as f32)
+            } else {
+                v_lo75
             };
-            (std, q(0.75) - q(0.25))
+            let q25 = if cnt == 2 {
+                let v_hi25 = slice_min(&sort_buf[1..2]);
+                v_lo75 + (v_hi25 - v_lo75) * 0.25f32
+            } else {
+                let pos25 = 0.25f32 * last;
+                let lo25 = pos25.floor() as usize;
+                let hi25 = lo25 + 1;
+                select_nth_f32(&mut sort_buf[..lo75], lo25);
+                let v_lo25 = sort_buf[lo25];
+                if pos25 == (lo25 as f32) {
+                    v_lo25
+                } else {
+                    let v_hi25 = if hi25 == lo75 { v_lo75 } else { slice_min(&sort_buf[lo25 + 1..lo75]) };
+                    v_lo25 + (v_hi25 - v_lo25) * (pos25 - lo25 as f32)
+                }
+            };
+            (std, q75 - q25)
         } else {
             (0.0f32, 0.0f32)
         };
@@ -1124,40 +1967,57 @@ fn compute_frame_features(ctx: &[f32], loc: f32, raw_scale: f32, out: &mut [f32;
 // --- Core Execution Scratch Arena ---
 
 struct Scratch {
-    state: Vec<f32>,      // [MAX_ROW_TOKENS * D]
-    prev_state: Vec<f32>, // lazily sized only on last-layer multi-row
-    k: Vec<f32>,          // [MAX_TOKENS * D]
-    v: Vec<f32>,          // [MAX_TOKENS * D]
-    q: Vec<f32>,          // [TILE * D]
-    norm: Vec<f32>,       // [TILE * D]
+    state: Vec<f32>, // [MAX_ROW_TOKENS * D]
+    k: Vec<f32>,     // [MAX_TOKENS * D]
+    v: Vec<f32>,     // [MAX_TOKENS * D]
+    q_buf: Vec<f32>, // [MAX_TOKENS * D] when SINGLE_PASS_QKV else [TILE * D]
+    norm: Vec<f32>,  // [TILE * D]
     tmp: Vec<f32>,        // [TILE * D]
     ff_hid: Vec<f32>,     // [TILE * FF]
     out_raw: Vec<f32>,    // [MAX_OUT_PATCHES * OUT_WIDTH]
-    scores: [f32; MAX_TOKENS],
-    phase_cos: [f32; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
-    phase_sin: [f32; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
+    scores: Vec<f32>,
+    phase_cos: Vec<f32>,
+    phase_sin: Vec<f32>,
     qt: QuantTile,
     speeds: [f32; HEAD_DIM / 2],
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
     sort_buf: Vec<f32>,
 }
 
 impl Scratch {
     fn new() -> Self {
+        let speeds = make_pair_speeds();
+        let half = HEAD_DIM / 2;
+        let n_pos = MAX_TOKENS + 1;
+        let mut rope_cos = vec![1.0f32; n_pos * half];
+        let mut rope_sin = vec![0.0f32; n_pos * half];
+        for idx in 0..n_pos {
+            let pos = (idx as i32) - 1;
+            let pf = pos as f32;
+            let off = idx * half;
+            for p in (0..half).step_by(2) {
+                let (sn, cs) = (pf * speeds[p]).sin_cos();
+                rope_cos[off + p] = cs;
+                rope_sin[off + p] = sn;
+            }
+        }
         Self {
             state: vec![0.0; MAX_ROW_TOKENS * D],
-            prev_state: Vec::new(),
             k: vec![0.0; MAX_TOKENS * D],
             v: vec![0.0; MAX_TOKENS * D],
-            q: vec![0.0; TILE * D],
+            q_buf: vec![0.0; if SINGLE_PASS_QKV { MAX_TOKENS } else { TILE } * D],
             norm: vec![0.0; TILE * D],
             tmp: vec![0.0; TILE * D],
             ff_hid: vec![0.0; TILE * FF],
             out_raw: if HAS_BACK { vec![0.0; MAX_OUT_PATCHES * OUT_WIDTH] } else { Vec::new() },
-            scores: [0.0; MAX_TOKENS],
-            phase_cos: [1.0; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
-            phase_sin: [0.0; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
+            scores: vec![0.0; 4 * MAX_TOKENS],
+            phase_cos: vec![1.0; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
+            phase_sin: vec![0.0; MAX_ROWS * HEADS * (HEAD_DIM / 2)],
             qt: QuantTile::new(),
-            speeds: make_pair_speeds(),
+            speeds,
+            rope_cos,
+            rope_sin,
             sort_buf: if HAS_FRONT { vec![0.0; MAX_CONTEXT] } else { Vec::new() },
         }
     }
@@ -1175,11 +2035,11 @@ struct RunMeta {
     loc: [f32; MAX_ROWS],
     scale: [f32; MAX_ROWS],
     skip: [u8; MAX_ROWS],
-    attn_mask: [u8; MAX_ROW_TOKENS],
-    ctx_mask: [u8; MAX_ROWS * (MAX_CONTEXT / PATCH)],
-    pos_ids: [i32; MAX_TOKENS],
-    fut_cov_mask: [u8; MAX_TARGETS * MAX_HORIZON],
-    agg_mask: [u8; MAX_HORIZON],
+    attn_mask: Vec<u8>,
+    ctx_mask: Vec<u8>,
+    pos_ids: Vec<i32>,
+    fut_cov_mask: Vec<u8>,
+    agg_mask: Vec<u8>,
 }
 
 impl RunMeta {
@@ -1196,18 +2056,25 @@ impl RunMeta {
             loc: [0.0; MAX_ROWS],
             scale: [1.0; MAX_ROWS],
             skip: [0; MAX_ROWS],
-            attn_mask: [0; MAX_ROW_TOKENS],
-            ctx_mask: [0; MAX_ROWS * (MAX_CONTEXT / PATCH)],
-            pos_ids: [0; MAX_TOKENS],
-            fut_cov_mask: [0; MAX_TARGETS * MAX_HORIZON],
-            agg_mask: [0; MAX_HORIZON],
+            attn_mask: vec![0; MAX_ROW_TOKENS],
+            ctx_mask: vec![0; MAX_ROWS * (MAX_CONTEXT / PATCH)],
+            pos_ids: vec![0; MAX_TOKENS],
+            fut_cov_mask: vec![0; MAX_TARGETS * MAX_HORIZON],
+            agg_mask: vec![0; MAX_HORIZON],
         }
     }
 }
 
 // --- Encoder Layer Execution ---
 
-fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
+#[inline(never)]
+fn run_encoder_layers(
+    w: &[u8],
+    meta: &RunMeta,
+    s: &mut Scratch,
+    #[cfg(feature = "c3-mini")] group_ov_vals: &[i16],
+    #[cfg(feature = "c3-mini")] group_ov_scales: &[f32],
+) -> usize {
     let n_rows = meta.n_rows;
     let total_tokens = meta.total_tokens;
     let f = meta.num_out_patches;
@@ -1219,13 +2086,21 @@ fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
         let n_out = if is_very_last { f } else { cur_tokens };
         let q_start = cur_tokens - n_out;
 
-        // If very last layer AND multi-row, save block_input for SeriesPhase angles_from_input!
+        // If very last layer AND multi-row, compute SeriesPhase angles from pre-TimeSelfAttention state.
         if is_very_last && n_rows > 1 {
-            let need = n_rows * cur_tokens * D;
-            if s.prev_state.len() < need {
-                s.prev_state.resize(need, 0.0);
-            }
-            s.prev_state[..need].copy_from_slice(&s.state[..need]);
+            compute_series_phase(
+                w,
+                loff + L_GRP_PHASE,
+                &s.state,
+                n_rows,
+                total_tokens,
+                &meta.ctx_mask,
+                meta.num_ctx_patches,
+                meta.num_text_tokens,
+                &s.speeds,
+                &mut s.phase_cos,
+                &mut s.phase_sin,
+            );
         }
 
         // 1. TimeSelfAttention (independent per row, tiled over TILE=32 for minimal scratch RAM)
@@ -1239,170 +2114,360 @@ fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
                 }
             }
             let logn_base = 1.0 + ((n_kept.max(1) as f32) / LOGN_REF_TIME).ln() / LOGN_REF_TIME.ln();
+            let n_active = row_mask[..cur_tokens].iter().filter(|&&m| m != 0).count();
+            let head_stride = n_active * HEAD_DIM;
 
-            // Pass 1: Project & rotate K, V over all cur_tokens in TILE chunks
-            let mut t = 0;
-            while t < cur_tokens {
-                let chunk = (cur_tokens - t).min(TILE);
-                rms_norm_rows::<D>(
-                    w,
-                    loff + L_TIME_NORM,
-                    &s.state[row_off + t * D..row_off + (t + chunk) * D],
-                    chunk,
-                    &mut s.norm[..chunk * D],
-                );
-                s.qt.prepare::<D>(&s.norm[..chunk * D], chunk);
-                q8_mat_prepared::<D, D>(w, loff + L_TIME_K, &s.qt, chunk, &mut s.k[t * D..(t + chunk) * D]);
-                q8_mat_prepared::<D, D>(w, loff + L_TIME_V, &s.qt, chunk, &mut s.v[t * D..(t + chunk) * D]);
-                for ki in t..(t + chunk) {
-                    let pos = meta.pos_ids[ki];
-                    for h in 0..HEADS {
-                        let head = &mut s.k[ki * D + h * HEAD_DIM..ki * D + (h + 1) * HEAD_DIM];
-                        rms_norm_inplace_head(w, loff + L_TIME_KNORM, head, 1.0);
-                        apply_time_rope_head(head, pos, &s.speeds);
-                    }
-                }
-                t += chunk;
-            }
-
-            // Pass 2: Project Q, attend, project time.o, and add residual in TILE chunks
-            let mut qi_base = 0;
-            while qi_base < n_out {
-                let ch = (n_out - qi_base).min(TILE);
-                let src_tok = q_start + qi_base;
-                rms_norm_rows::<D>(
-                    w,
-                    loff + L_TIME_NORM,
-                    &s.state[row_off + src_tok * D..row_off + (src_tok + ch) * D],
-                    ch,
-                    &mut s.norm[..ch * D],
-                );
-                s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-                q8_mat_prepared::<D, D>(w, loff + L_TIME_Q, &s.qt, ch, &mut s.q[..ch * D]);
-                for qi in 0..ch {
-                    let pos = meta.pos_ids[src_tok + qi];
-                    for h in 0..HEADS {
-                        let gain = read_f32_le(w, loff + L_TIME_LOGN + h * 4);
-                        let head = &mut s.q[qi * D + h * HEAD_DIM..qi * D + (h + 1) * HEAD_DIM];
-                        rms_norm_inplace_head(w, loff + L_TIME_QNORM, head, logn_base * gain);
-                        apply_time_rope_head(head, pos, &s.speeds);
-                    }
-                }
-                sdpa_heads(
-                    &s.q[..ch * D],
-                    &s.k[..cur_tokens * D],
-                    &s.v[..cur_tokens * D],
-                    ch,
-                    cur_tokens,
-                    row_mask,
-                    &mut s.norm[..ch * D],
-                    &mut s.scores,
-                );
-                s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-                q8_mat_prepared::<D, D>(w, loff + L_TIME_O, &s.qt, ch, &mut s.tmp[..ch * D]);
-                if is_very_last {
-                    let src_base = row_off + src_tok * D;
-                    let dst_base = r * n_out * D + qi_base * D;
-                    for i in 0..ch * D {
-                        s.state[dst_base + i] = s.state[src_base + i] + s.tmp[i];
-                    }
-                } else {
-                    add_slice(
-                        &mut s.state[row_off + src_tok * D..row_off + (src_tok + ch) * D],
-                        &s.tmp[..ch * D],
+            if SINGLE_PASS_QKV {
+                // Single-pass QKV: 0..q_start computes K,V only; q_start..cur_tokens reuses s.qt for K,V,Q -> s.q_buf
+                let mut active_idx = 0usize;
+                let mut t = 0;
+                while t < cur_tokens {
+                    let end = if t < q_start { q_start } else { cur_tokens };
+                    let chunk = (end - t).min(TILE);
+                    rms_norm_rows::<D>(
+                        w,
+                        loff + L_TIME_NORM,
+                        &s.state[row_off + t * D..row_off + (t + chunk) * D],
+                        chunk,
+                        &mut s.norm[..chunk * D],
                     );
+                    s.qt.prepare(D, &s.norm[..chunk * D], chunk);
+                    q8_mat_prepared::<D>(w, loff + L_TIME_K, D, &s.qt, chunk, &mut s.tmp[..chunk * D]);
+                    let mut k_idx = active_idx;
+                    for local in 0..chunk {
+                        let ki = t + local;
+                        if row_mask[ki] == 0 {
+                            continue;
+                        }
+                        let tok = &mut s.tmp[local * D..(local + 1) * D];
+                        for h in 0..HEADS {
+                            rms_norm_inplace_head(w, loff + L_TIME_KNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
+                        }
+                        apply_time_rope_token(tok, meta.pos_ids[ki], &s.rope_cos, &s.rope_sin, &s.speeds);
+                        for h in 0..HEADS {
+                            let dst_off = h * head_stride + k_idx * HEAD_DIM;
+                            s.k[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                        }
+                        k_idx += 1;
+                    }
+                    q8_mat_prepared::<D>(w, loff + L_TIME_V, D, &s.qt, chunk, &mut s.tmp[..chunk * D]);
+                    let mut v_idx = active_idx;
+                    for local in 0..chunk {
+                        let ki = t + local;
+                        if row_mask[ki] == 0 {
+                            continue;
+                        }
+                        let tok = &s.tmp[local * D..(local + 1) * D];
+                        for h in 0..HEADS {
+                            let dst_off = h * head_stride + v_idx * HEAD_DIM;
+                            s.v[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                        }
+                        v_idx += 1;
+                    }
+                    if t >= q_start {
+                        let q_dst = &mut s.q_buf[(t - q_start) * D..(t - q_start + chunk) * D];
+                        q8_mat_prepared::<D>(w, loff + L_TIME_Q, D, &s.qt, chunk, q_dst);
+                        for qi in 0..chunk {
+                            let tok = &mut q_dst[qi * D..(qi + 1) * D];
+                            for h in 0..HEADS {
+                                let gain = read_f32_le(w, loff + L_TIME_LOGN + h * 4);
+                                rms_norm_inplace_head(w, loff + L_TIME_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], logn_base * gain);
+                            }
+                            apply_time_rope_token(tok, meta.pos_ids[t + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
+                        }
+                    }
+                    active_idx = k_idx;
+                    t += chunk;
                 }
-                qi_base += ch;
+
+                sdpa_heads_hm_inplace(&mut s.q_buf[..n_out * D], &s.k, &s.v, n_out, n_active, &mut s.scores);
+
+                let mut qi_base = 0;
+                while qi_base < n_out {
+                    let ch = (n_out - qi_base).min(TILE);
+                    let src_tok = q_start + qi_base;
+                    s.qt.prepare(D, &s.q_buf[qi_base * D..(qi_base + ch) * D], ch);
+                    q8_mat_prepared::<D>(w, loff + L_TIME_O, D, &s.qt, ch, &mut s.tmp[..ch * D]);
+                    if is_very_last {
+                        let src_base = row_off + src_tok * D;
+                        let dst_base = r * n_out * D + qi_base * D;
+                        for i in 0..ch * D {
+                            s.state[dst_base + i] = s.state[src_base + i] + s.tmp[i];
+                        }
+                    } else {
+                        add_slice(
+                            &mut s.state[row_off + src_tok * D..row_off + (src_tok + ch) * D],
+                            &s.tmp[..ch * D],
+                        );
+                    }
+                    qi_base += ch;
+                }
+            } else {
+                // Two-pass QKV (c3-small-front / c3-small-back) to stay strictly < 96 MB
+                let mut active_idx = 0usize;
+                let mut t = 0;
+                while t < cur_tokens {
+                    let chunk = (cur_tokens - t).min(TILE);
+                    rms_norm_rows::<D>(
+                        w,
+                        loff + L_TIME_NORM,
+                        &s.state[row_off + t * D..row_off + (t + chunk) * D],
+                        chunk,
+                        &mut s.norm[..chunk * D],
+                    );
+                    s.qt.prepare(D, &s.norm[..chunk * D], chunk);
+                    q8_mat_prepared::<D>(w, loff + L_TIME_K, D, &s.qt, chunk, &mut s.tmp[..chunk * D]);
+                    let mut k_idx = active_idx;
+                    for local in 0..chunk {
+                        let ki = t + local;
+                        if row_mask[ki] == 0 {
+                            continue;
+                        }
+                        let tok = &mut s.tmp[local * D..(local + 1) * D];
+                        for h in 0..HEADS {
+                            rms_norm_inplace_head(w, loff + L_TIME_KNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
+                        }
+                        apply_time_rope_token(tok, meta.pos_ids[ki], &s.rope_cos, &s.rope_sin, &s.speeds);
+                        for h in 0..HEADS {
+                            let dst_off = h * head_stride + k_idx * HEAD_DIM;
+                            s.k[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                        }
+                        k_idx += 1;
+                    }
+                    q8_mat_prepared::<D>(w, loff + L_TIME_V, D, &s.qt, chunk, &mut s.tmp[..chunk * D]);
+                    let mut v_idx = active_idx;
+                    for local in 0..chunk {
+                        let ki = t + local;
+                        if row_mask[ki] == 0 {
+                            continue;
+                        }
+                        let tok = &s.tmp[local * D..(local + 1) * D];
+                        for h in 0..HEADS {
+                            let dst_off = h * head_stride + v_idx * HEAD_DIM;
+                            s.v[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                        }
+                        v_idx += 1;
+                    }
+                    active_idx = k_idx;
+                    t += chunk;
+                }
+
+                let mut qi_base = 0;
+                while qi_base < n_out {
+                    let ch = (n_out - qi_base).min(TILE);
+                    let src_tok = q_start + qi_base;
+                    rms_norm_rows::<D>(
+                        w,
+                        loff + L_TIME_NORM,
+                        &s.state[row_off + src_tok * D..row_off + (src_tok + ch) * D],
+                        ch,
+                        &mut s.norm[..ch * D],
+                    );
+                    s.qt.prepare(D, &s.norm[..ch * D], ch);
+                    q8_mat_prepared::<D>(w, loff + L_TIME_Q, D, &s.qt, ch, &mut s.q_buf[..ch * D]);
+                    for qi in 0..ch {
+                        let tok = &mut s.q_buf[qi * D..(qi + 1) * D];
+                        for h in 0..HEADS {
+                            let gain = read_f32_le(w, loff + L_TIME_LOGN + h * 4);
+                            rms_norm_inplace_head(w, loff + L_TIME_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], logn_base * gain);
+                        }
+                        apply_time_rope_token(tok, meta.pos_ids[src_tok + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
+                    }
+                    sdpa_heads_hm_inplace(&mut s.q_buf[..ch * D], &s.k, &s.v, ch, n_active, &mut s.scores);
+                    s.qt.prepare(D, &s.q_buf[..ch * D], ch);
+                    q8_mat_prepared::<D>(w, loff + L_TIME_O, D, &s.qt, ch, &mut s.tmp[..ch * D]);
+                    if is_very_last {
+                        let src_base = row_off + src_tok * D;
+                        let dst_base = r * n_out * D + qi_base * D;
+                        for i in 0..ch * D {
+                            s.state[dst_base + i] = s.state[src_base + i] + s.tmp[i];
+                        }
+                    } else {
+                        add_slice(
+                            &mut s.state[row_off + src_tok * D..row_off + (src_tok + ch) * D],
+                            &s.tmp[..ch * D],
+                        );
+                    }
+                    qi_base += ch;
+                }
             }
         }
         cur_tokens = n_out;
 
         // 2. GroupSelfAttention
         if n_rows == 1 {
-            // Exact univariate shortcut (layers.py:428): state += o(v(norm(state))) in TILE chunks
-            let mut t = 0;
-            while t < cur_tokens {
-                let ch = (cur_tokens - t).min(TILE);
-                rms_norm_rows::<D>(w, loff + L_GRP_NORM, &s.state[t * D..(t + ch) * D], ch, &mut s.norm[..ch * D]);
-                s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-                q8_mat_prepared::<D, D>(w, loff + L_GRP_V, &s.qt, ch, &mut s.tmp[..ch * D]);
-                s.qt.prepare::<D>(&s.tmp[..ch * D], ch);
-                q8_mat_prepared::<D, D>(w, loff + L_GRP_O, &s.qt, ch, &mut s.norm[..ch * D]);
-                add_slice(&mut s.state[t * D..(t + ch) * D], &s.norm[..ch * D]);
-                t += ch;
+            // Exact univariate shortcut (layers.py:428): state += (O @ V)(norm(state)) in TILE chunks
+            #[cfg(feature = "c3-mini")]
+            {
+                let ng = D / 64;
+                let ov_vals = &group_ov_vals[li * D * D..(li + 1) * D * D];
+                let ov_scales = &group_ov_scales[li * D * ng..(li + 1) * D * ng];
+                let mut t = 0;
+                while t < cur_tokens {
+                    let ch = (cur_tokens - t).min(TILE);
+                    rms_norm_rows::<D>(w, loff + L_GRP_NORM, &s.state[t * D..(t + ch) * D], ch, &mut s.norm[..ch * D]);
+                    s.qt.prepare(D, &s.norm[..ch * D], ch);
+                    q12_mat_add_prepared::<D, D>(ov_scales, ov_vals, &s.qt, ch, &mut s.state[t * D..(t + ch) * D]);
+                    t += ch;
+                }
+            }
+            #[cfg(not(feature = "c3-mini"))]
+            {
+                let mut t = 0;
+                while t < cur_tokens {
+                    let ch = (cur_tokens - t).min(TILE);
+                    rms_norm_rows::<D>(w, loff + L_GRP_NORM, &s.state[t * D..(t + ch) * D], ch, &mut s.norm[..ch * D]);
+                    s.qt.prepare(D, &s.norm[..ch * D], ch);
+                    q8_mat_prepared::<D>(w, loff + L_GRP_V, D, &s.qt, ch, &mut s.tmp[..ch * D]);
+                    s.qt.prepare(D, &s.tmp[..ch * D], ch);
+                    q8_mat_prepared::<D>(w, loff + L_GRP_O, D, &s.qt, ch, &mut s.norm[..ch * D]);
+                    add_slice(&mut s.state[t * D..(t + ch) * D], &s.norm[..ch * D]);
+                    t += ch;
+                }
             }
         } else {
             // Full multi-row GroupSelfAttention with SeriesPhase!
-            let src_slice = if is_very_last { &s.prev_state } else { &s.state };
-            compute_series_phase(
-                w,
-                loff + L_GRP_PHASE,
-                src_slice,
-                n_rows,
-                total_tokens,
-                &meta.ctx_mask,
-                meta.num_ctx_patches,
-                meta.num_text_tokens,
-                &s.speeds,
-                &mut s.phase_cos,
-                &mut s.phase_sin,
-            );
+            if !is_very_last {
+                compute_series_phase(
+                    w,
+                    loff + L_GRP_PHASE,
+                    &s.state,
+                    n_rows,
+                    total_tokens,
+                    &meta.ctx_mask,
+                    meta.num_ctx_patches,
+                    meta.num_text_tokens,
+                    &s.speeds,
+                    &mut s.phase_cos,
+                    &mut s.phase_sin,
+                );
+            }
             let unturned = if is_very_last { 0 } else { meta.num_text_tokens };
             let mask_offset = if is_very_last { total_tokens - f } else { 0 };
             let half = HEAD_DIM / 2;
 
-            // Process each time position t across the n_rows rows (n_rows <= 8, fits in 1 tile!)
-            let mut g_in = [0.0f32; MAX_ROWS * D];
-            let mut g_mask = [0u8; MAX_ROWS];
-            for t in 0..cur_tokens {
-                let mut n_kept = 0u32;
-                for r in 0..n_rows {
-                    g_in[r * D..(r + 1) * D].copy_from_slice(&s.state[(r * cur_tokens + t) * D..(r * cur_tokens + t + 1) * D]);
-                    let m = meta.attn_mask[r * total_tokens + mask_offset + t];
-                    g_mask[r] = m;
-                    if m != 0 {
-                        n_kept += 1;
-                    }
-                }
-                let g_logn = 1.0 + ((n_kept.max(1) as f32) / LOGN_REF_GROUP).ln() / LOGN_REF_GROUP.ln();
-                rms_norm_rows::<D>(w, loff + L_GRP_NORM, &g_in[..n_rows * D], n_rows, &mut s.norm[..n_rows * D]);
-                s.qt.prepare::<D>(&s.norm[..n_rows * D], n_rows);
-                q8_mat_prepared::<D, D>(w, loff + L_GRP_Q, &s.qt, n_rows, &mut s.q[..n_rows * D]);
-                q8_mat_prepared::<D, D>(w, loff + L_GRP_K, &s.qt, n_rows, &mut s.k[..n_rows * D]);
-                q8_mat_prepared::<D, D>(w, loff + L_GRP_V, &s.qt, n_rows, &mut s.v[..n_rows * D]);
-
-                let turn_now = t >= unturned;
-                for r in 0..n_rows {
-                    for h in 0..HEADS {
-                        let gain = read_f32_le(w, loff + L_GRP_LOGN + h * 4);
-                        let qh = &mut s.q[r * D + h * HEAD_DIM..r * D + (h + 1) * HEAD_DIM];
-                        let kh = &mut s.k[r * D + h * HEAD_DIM..r * D + (h + 1) * HEAD_DIM];
-                        rms_norm_inplace_head(w, loff + L_GRP_QNORM, qh, g_logn * gain);
-                        rms_norm_inplace_head(w, loff + L_GRP_KNORM, kh, 1.0);
-                        if turn_now {
-                            let pb = (r * HEADS + h) * half;
-                            apply_series_phase_head(qh, &s.phase_cos[pb..pb + half], &s.phase_sin[pb..pb + half]);
-                            apply_series_phase_head(kh, &s.phase_cos[pb..pb + half], &s.phase_sin[pb..pb + half]);
+            // Batch up to TILE / n_rows active time positions into a single Q/K/V/O tile (0 extra RAM)
+            let b_pos_max = TILE / n_rows;
+            let k_hm_off = TILE * D;
+            let v_hm_off = TILE * D;
+            let mut pos_idx = [0usize; TILE];
+            let mut pos_kept = [0usize; TILE];
+            let mut g_mask = [0u8; TILE * MAX_ROWS];
+            let mut t = 0;
+            while t < cur_tokens {
+                let mut b_pos = 0usize;
+                while t < cur_tokens && b_pos < b_pos_max {
+                    let mut n_kept = 0usize;
+                    for r in 0..n_rows {
+                        let m = meta.attn_mask[r * total_tokens + mask_offset + t];
+                        g_mask[b_pos * n_rows + r] = m;
+                        if m != 0 {
+                            n_kept += 1;
                         }
                     }
+                    if n_kept > 0 {
+                        pos_idx[b_pos] = t;
+                        pos_kept[b_pos] = n_kept;
+                        b_pos += 1;
+                    }
+                    t += 1;
                 }
-                sdpa_heads(
-                    &s.q[..n_rows * D],
-                    &s.k[..n_rows * D],
-                    &s.v[..n_rows * D],
-                    n_rows,
-                    n_rows,
-                    &g_mask[..n_rows],
-                    &mut s.norm[..n_rows * D],
-                    &mut s.scores,
-                );
-                s.qt.prepare::<D>(&s.norm[..n_rows * D], n_rows);
-                q8_mat_prepared::<D, D>(w, loff + L_GRP_O, &s.qt, n_rows, &mut s.tmp[..n_rows * D]);
-                for r in 0..n_rows {
-                    add_slice(
-                        &mut s.state[(r * cur_tokens + t) * D..(r * cur_tokens + t + 1) * D],
-                        &s.tmp[r * D..(r + 1) * D],
+                if b_pos == 0 {
+                    break;
+                }
+                let ntok = b_pos * n_rows;
+                for p in 0..b_pos {
+                    let pt = pos_idx[p];
+                    for r in 0..n_rows {
+                        let dst = (p * n_rows + r) * D;
+                        let src = (r * cur_tokens + pt) * D;
+                        s.tmp[dst..dst + D].copy_from_slice(&s.state[src..src + D]);
+                    }
+                }
+                rms_norm_rows::<D>(w, loff + L_GRP_NORM, &s.tmp[..ntok * D], ntok, &mut s.norm[..ntok * D]);
+                s.qt.prepare(D, &s.norm[..ntok * D], ntok);
+                q8_mat_prepared::<D>(w, loff + L_GRP_Q, D, &s.qt, ntok, &mut s.q_buf[..ntok * D]);
+                q8_mat_prepared::<D>(w, loff + L_GRP_K, D, &s.qt, ntok, &mut s.k[..ntok * D]);
+                q8_mat_prepared::<D>(w, loff + L_GRP_V, D, &s.qt, ntok, &mut s.v[..ntok * D]);
+
+                for p in 0..b_pos {
+                    let n_active = pos_kept[p];
+                    let base_tok = p * n_rows;
+                    if n_active == 1 {
+                        let mut active_r = 0usize;
+                        for r in 0..n_rows {
+                            if g_mask[base_tok + r] != 0 {
+                                active_r = r;
+                                break;
+                            }
+                        }
+                        let v_src = (base_tok + active_r) * D;
+                        for r in 0..n_rows {
+                            let q_dst = (base_tok + r) * D;
+                            s.q_buf[q_dst..q_dst + D].copy_from_slice(&s.v[v_src..v_src + D]);
+                        }
+                        continue;
+                    }
+                    let head_stride = n_active * HEAD_DIM;
+                    let g_logn = 1.0 + ((n_active as f32) / LOGN_REF_GROUP).ln() / LOGN_REF_GROUP.ln();
+                    let turn_now = pos_idx[p] >= unturned;
+
+                    for r in 0..n_rows {
+                        for h in 0..HEADS {
+                            let gain = read_f32_le(w, loff + L_GRP_LOGN + h * 4);
+                            let qh = &mut s.q_buf[(base_tok + r) * D + h * HEAD_DIM..(base_tok + r) * D + (h + 1) * HEAD_DIM];
+                            rms_norm_inplace_head(w, loff + L_GRP_QNORM, qh, g_logn * gain);
+                            if turn_now {
+                                let pb = (r * HEADS + h) * half;
+                                apply_series_phase_head(qh, &s.phase_cos[pb..pb + half], &s.phase_sin[pb..pb + half]);
+                            }
+                        }
+                    }
+
+                    let (k_batch, k_hm) = s.k.split_at_mut(k_hm_off);
+                    let (v_batch, v_hm) = s.v.split_at_mut(v_hm_off);
+                    let mut k_idx = 0usize;
+                    for r in 0..n_rows {
+                        if g_mask[base_tok + r] == 0 {
+                            continue;
+                        }
+                        let k_tok = &mut k_batch[(base_tok + r) * D..(base_tok + r + 1) * D];
+                        let v_tok = &v_batch[(base_tok + r) * D..(base_tok + r + 1) * D];
+                        for h in 0..HEADS {
+                            let kh = &mut k_tok[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+                            rms_norm_inplace_head(w, loff + L_GRP_KNORM, kh, 1.0);
+                            if turn_now {
+                                let pb = (r * HEADS + h) * half;
+                                apply_series_phase_head(kh, &s.phase_cos[pb..pb + half], &s.phase_sin[pb..pb + half]);
+                            }
+                            let dst_off = h * head_stride + k_idx * HEAD_DIM;
+                            k_hm[dst_off..dst_off + HEAD_DIM].copy_from_slice(kh);
+                            v_hm[dst_off..dst_off + HEAD_DIM].copy_from_slice(&v_tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                        }
+                        k_idx += 1;
+                    }
+
+                    sdpa_heads_hm_inplace(
+                        &mut s.q_buf[base_tok * D..(base_tok + n_rows) * D],
+                        k_hm,
+                        v_hm,
+                        n_rows,
+                        n_active,
+                        &mut s.scores,
                     );
+                }
+
+                s.qt.prepare(D, &s.q_buf[..ntok * D], ntok);
+                q8_mat_prepared::<D>(w, loff + L_GRP_O, D, &s.qt, ntok, &mut s.tmp[..ntok * D]);
+                for p in 0..b_pos {
+                    let pt = pos_idx[p];
+                    for r in 0..n_rows {
+                        let src = (p * n_rows + r) * D;
+                        add_slice(
+                            &mut s.state[(r * cur_tokens + pt) * D..(r * cur_tokens + pt + 1) * D],
+                            &s.tmp[src..src + D],
+                        );
+                    }
                 }
             }
         }
@@ -1413,11 +2478,11 @@ fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
         while t < total_tok {
             let chunk = (total_tok - t).min(TILE);
             rms_norm_rows::<D>(w, loff + L_FF_NORM, &s.state[t * D..(t + chunk) * D], chunk, &mut s.norm[..chunk * D]);
-            s.qt.prepare::<D>(&s.norm[..chunk * D], chunk);
-            q8_mat_prepared::<D, FF>(w, loff + L_FF_WI, &s.qt, chunk, &mut s.ff_hid[..chunk * FF]);
+            s.qt.prepare(D, &s.norm[..chunk * D], chunk);
+            q8_mat_prepared::<D>(w, loff + L_FF_WI, FF, &s.qt, chunk, &mut s.ff_hid[..chunk * FF]);
             silu_inplace(&mut s.ff_hid[..chunk * FF]);
-            s.qt.prepare::<FF>(&s.ff_hid[..chunk * FF], chunk);
-            q8_mat_prepared::<FF, D>(w, loff + L_FF_WO, &s.qt, chunk, &mut s.tmp[..chunk * D]);
+            s.qt.prepare(FF, &s.ff_hid[..chunk * FF], chunk);
+            q8_mat_prepared::<FF>(w, loff + L_FF_WO, D, &s.qt, chunk, &mut s.tmp[..chunk * D]);
             add_slice(&mut s.state[t * D..(t + chunk) * D], &s.tmp[..chunk * D]);
             t += chunk;
         }
@@ -1445,7 +2510,57 @@ fn run_front_stage(
     agg_mask_in: &[u8; MAX_HORIZON],
     meta: &mut RunMeta,
     s: &mut Scratch,
+    #[cfg(feature = "c3-mini")] fp32_4out: &[f32],
 ) -> bool {
+    run_front_stage_inner(
+        w,
+        n_rows,
+        n_targets,
+        ctx_len,
+        horizon,
+        has_text,
+        has_agg,
+        ctx_buf,
+        fut_cov_buf,
+        text_embeds_buf,
+        text_counts,
+        row_tags,
+        scale_hints,
+        agg_mask_in,
+        meta,
+        s,
+        None,
+        false,
+        #[cfg(feature = "c3-mini")]
+        fp32_4out,
+    )
+}
+
+#[cfg(any(feature = "c3-mini", feature = "c3-small-front"))]
+#[inline(never)]
+fn run_front_stage_inner(
+    w: &[u8],
+    n_rows: usize,
+    n_targets: usize,
+    ctx_len: usize,
+    horizon: usize,
+    has_text: bool,
+    has_agg: bool,
+    ctx_buf: &[f32],
+    fut_cov_buf: &[f32],
+    text_embeds_buf: &[f32],
+    text_counts: &[u32; MAX_ROWS],
+    row_tags: &[i32; MAX_ROWS],
+    scale_hints: &[f32; MAX_ROWS],
+    agg_mask_in: &[u8; MAX_HORIZON],
+    meta: &mut RunMeta,
+    s: &mut Scratch,
+    mut frame_cache: Option<(&mut [[f32; FRAME_IN]; MAX_ROWS], bool)>,
+    is_upsampled: bool,
+    #[cfg(feature = "c3-mini")] fp32_4out: &[f32],
+) -> bool {
+    #[cfg(not(feature = "c3-mini"))]
+    let fp32_4out: &[f32] = &[];
     if !(1..=MAX_ROWS).contains(&n_rows)
         || !(1..=MAX_TARGETS).contains(&n_targets)
         || n_targets > n_rows
@@ -1573,15 +2688,33 @@ fn run_front_stage(
             for lp in 0..ch {
                 let p = p_base + lp;
                 let mut any_obs = false;
-                for j in 0..PATCH {
-                    let t = p * PATCH + j;
-                    let off = lp * IN_WIDTH + j;
-                    patches[off] = (t as f32 - (c * PATCH) as f32) / TIME_ENC_SCALE;
-                    if t >= padding && row_ctx[t - padding].is_finite() {
-                        any_obs = true;
-                        let z = (row_ctx[t - padding] - loc) / scale;
-                        patches[off + PATCH] = if skip { z } else { z.asinh() };
-                        patches[off + 2 * PATCH] = 1.0;
+                if is_upsampled {
+                    let c_patch = (c * PATCH) as f32;
+                    for j in (0..PATCH).step_by(4) {
+                        let t = p * PATCH + j;
+                        let off = lp * IN_WIDTH + j;
+                        for k in 0..4 {
+                            patches[off + k] = ((t + k) as f32 - c_patch) / TIME_ENC_SCALE;
+                        }
+                        if t >= padding && row_ctx[t - padding].is_finite() {
+                            any_obs = true;
+                            let z = (row_ctx[t - padding] - loc) / scale;
+                            let az = if skip { z } else { z.asinh() };
+                            patches[off + PATCH..off + PATCH + 4].fill(az);
+                            patches[off + 2 * PATCH..off + 2 * PATCH + 4].fill(1.0);
+                        }
+                    }
+                } else {
+                    for j in 0..PATCH {
+                        let t = p * PATCH + j;
+                        let off = lp * IN_WIDTH + j;
+                        patches[off] = (t as f32 - (c * PATCH) as f32) / TIME_ENC_SCALE;
+                        if t >= padding && row_ctx[t - padding].is_finite() {
+                            any_obs = true;
+                            let z = (row_ctx[t - padding] - loc) / scale;
+                            patches[off + PATCH] = if skip { z } else { z.asinh() };
+                            patches[off + 2 * PATCH] = 1.0;
+                        }
                     }
                 }
                 meta.ctx_mask[r * c + p] = u8::from(any_obs);
@@ -1591,11 +2724,20 @@ fn run_front_stage(
                 }
             }
             let dst_off = (num_text_tokens + p_base) * D;
-            fp16_mat_bias::<IN_WIDTH, FF>(w, OFF_IN_HID_W, OFF_IN_HID_B, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF]);
+            #[cfg(feature = "c3-mini")]
+            let (in_hid_w, in_res_w) = (&fp32_4out[FP32_IN_HID..], &fp32_4out[FP32_IN_RES..]);
+            #[cfg(not(feature = "c3-mini"))]
+            let (in_hid_w, in_res_w) = (fp32_4out, fp32_4out);
+            io_mat_bias(w, OFF_IN_HID_W, OFF_IN_HID_B, in_hid_w, IN_WIDTH, FF, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF], false);
             silu_inplace(&mut s.ff_hid[..ch * FF]);
-            fp16_mat_bias::<FF, D>(w, OFF_IN_OUT_W, OFF_IN_OUT_B, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D]);
-            fp16_mat_bias::<IN_WIDTH, D>(w, OFF_IN_RES_W, OFF_IN_RES_B, &patches[..ch * IN_WIDTH], ch, &mut s.tmp[..ch * D]);
-            add_slice(&mut row_st[dst_off..dst_off + ch * D], &s.tmp[..ch * D]);
+            if IO_INNER_Q8 {
+                s.qt.prepare(FF, &s.ff_hid[..ch * FF], ch);
+                q8_mat_prepared::<FF>(w, OFF_IN_OUT_W, D, &s.qt, ch, &mut row_st[dst_off..dst_off + ch * D]);
+                add_bias_bytes(&mut row_st[dst_off..dst_off + ch * D], ch, D, w, OFF_IN_OUT_B);
+            } else {
+                fp16_mat_bias(w, OFF_IN_OUT_W, OFF_IN_OUT_B, FF, D, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D], false);
+            }
+            io_mat_bias(w, OFF_IN_RES_W, OFF_IN_RES_B, in_res_w, IN_WIDTH, D, &patches[..ch * IN_WIDTH], ch, &mut row_st[dst_off..dst_off + ch * D], true);
             p_base += ch;
         }
 
@@ -1611,28 +2753,58 @@ fn run_front_stage(
             patches[..ch * IN_WIDTH].fill(0.0);
             for lp in 0..ch {
                 let p = f_base + lp;
-                for j in 0..PATCH {
-                    let step = p * PATCH + j;
-                    let off = lp * IN_WIDTH + j;
-                    patches[off] = (step as f32) / TIME_ENC_SCALE;
-                    let is_known = step < horizon && row_fut[step].is_finite();
-                    if r < n_targets && step < horizon {
-                        meta.fut_cov_mask[r * horizon + step] = u8::from(is_known);
+                if is_upsampled {
+                    for j in (0..PATCH).step_by(4) {
+                        let step = p * PATCH + j;
+                        let off = lp * IN_WIDTH + j;
+                        for k in 0..4 {
+                            patches[off + k] = ((step + k) as f32) / TIME_ENC_SCALE;
+                        }
+                        let is_known = step < horizon && row_fut[step].is_finite();
+                        if r < n_targets && step < horizon {
+                            let end = (step + 4).min(horizon);
+                            meta.fut_cov_mask[r * horizon + step..r * horizon + end].fill(u8::from(is_known));
+                        }
+                        if is_known {
+                            let z = (row_fut[step] - loc) / scale;
+                            let az = if skip { z } else { z.asinh() };
+                            patches[off + PATCH..off + PATCH + 4].fill(az);
+                            patches[off + 2 * PATCH..off + 2 * PATCH + 4].fill(1.0);
+                        }
                     }
-                    if is_known {
-                        let z = (row_fut[step] - loc) / scale;
-                        patches[off + PATCH] = if skip { z } else { z.asinh() };
-                        patches[off + 2 * PATCH] = 1.0;
+                } else {
+                    for j in 0..PATCH {
+                        let step = p * PATCH + j;
+                        let off = lp * IN_WIDTH + j;
+                        patches[off] = (step as f32) / TIME_ENC_SCALE;
+                        let is_known = step < horizon && row_fut[step].is_finite();
+                        if r < n_targets && step < horizon {
+                            meta.fut_cov_mask[r * horizon + step] = u8::from(is_known);
+                        }
+                        if is_known {
+                            let z = (row_fut[step] - loc) / scale;
+                            patches[off + PATCH] = if skip { z } else { z.asinh() };
+                            patches[off + 2 * PATCH] = 1.0;
+                        }
                     }
                 }
                 meta.attn_mask[r * total_tokens + num_text_tokens + c + 1 + p] = 1;
             }
             let dst_off = (num_text_tokens + c + 1 + f_base) * D;
-            fp16_mat_bias::<IN_WIDTH, FF>(w, OFF_IN_HID_W, OFF_IN_HID_B, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF]);
+            #[cfg(feature = "c3-mini")]
+            let (in_hid_w, in_res_w) = (&fp32_4out[FP32_IN_HID..], &fp32_4out[FP32_IN_RES..]);
+            #[cfg(not(feature = "c3-mini"))]
+            let (in_hid_w, in_res_w) = (fp32_4out, fp32_4out);
+            io_mat_bias(w, OFF_IN_HID_W, OFF_IN_HID_B, in_hid_w, IN_WIDTH, FF, &patches[..ch * IN_WIDTH], ch, &mut s.ff_hid[..ch * FF], false);
             silu_inplace(&mut s.ff_hid[..ch * FF]);
-            fp16_mat_bias::<FF, D>(w, OFF_IN_OUT_W, OFF_IN_OUT_B, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D]);
-            fp16_mat_bias::<IN_WIDTH, D>(w, OFF_IN_RES_W, OFF_IN_RES_B, &patches[..ch * IN_WIDTH], ch, &mut s.tmp[..ch * D]);
-            add_slice(&mut row_st[dst_off..dst_off + ch * D], &s.tmp[..ch * D]);
+            if IO_INNER_Q8 {
+                s.qt.prepare(FF, &s.ff_hid[..ch * FF], ch);
+                q8_mat_prepared::<FF>(w, OFF_IN_OUT_W, D, &s.qt, ch, &mut row_st[dst_off..dst_off + ch * D]);
+                add_bias_bytes(&mut row_st[dst_off..dst_off + ch * D], ch, D, w, OFF_IN_OUT_B);
+            } else {
+                fp16_mat_bias(w, OFF_IN_OUT_W, OFF_IN_OUT_B, FF, D, &s.ff_hid[..ch * FF], ch, &mut row_st[dst_off..dst_off + ch * D], false);
+            }
+            io_mat_bias(w, OFF_IN_RES_W, OFF_IN_RES_B, in_res_w, IN_WIDTH, D, &patches[..ch * IN_WIDTH], ch, &mut row_st[dst_off..dst_off + ch * D], true);
             f_base += ch;
         }
 
@@ -1648,49 +2820,43 @@ fn run_front_stage(
             let cnt = text_counts[r] as usize;
             let tag = row_tags[r];
             let has_tag = any_tags && tag >= 0 && (tag as usize) < NUM_ROW_TAGS;
-            let mut slot_in = vec![0.0f32; max_text_slots * TEXT_EMBED_DIM];
-            let mut slot_vis = [0u8; MAX_TEXT_SLOTS];
             for k in 0..cnt {
                 let src_off = (text_offsets[r] + k) * TEXT_EMBED_DIM;
-                slot_in[k * TEXT_EMBED_DIM..(k + 1) * TEXT_EMBED_DIM]
+                s.k[k * TEXT_EMBED_DIM..(k + 1) * TEXT_EMBED_DIM]
                     .copy_from_slice(&text_embeds_buf[src_off..src_off + TEXT_EMBED_DIM]);
-                slot_vis[k] = 1;
             }
             if has_tag {
                 let tag_slot = cnt;
                 let tag_off = OFF_TEXT_TAGS + (tag as usize) * TEXT_EMBED_DIM * 4;
                 for j in 0..TEXT_EMBED_DIM {
-                    slot_in[tag_slot * TEXT_EMBED_DIM + j] = read_f32_le(w, tag_off + j * 4);
+                    s.k[tag_slot * TEXT_EMBED_DIM + j] = read_f32_le(w, tag_off + j * 4);
                 }
-                slot_vis[tag_slot] = 1;
             }
             let total_filled = cnt + usize::from(has_tag);
             if total_filled > 0 {
-                // Project filled slots through TextPrefix.projector (Q8_G64 + SiLU)
-                let mut proj_out = vec![0.0f32; total_filled * D];
+                // Project filled slots through TextPrefix.projector (Q8_G64 + SiLU) directly into row_st
                 let mut st_i = 0;
                 while st_i < total_filled {
                     let ch = (total_filled - st_i).min(TILE);
-                    s.qt.prepare::<TEXT_EMBED_DIM>(&slot_in[st_i * TEXT_EMBED_DIM..(st_i + ch) * TEXT_EMBED_DIM], ch);
-                    q8_mat_prepared::<TEXT_EMBED_DIM, FF>(w, OFF_TEXT_PROJ_HID_W, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
+                    s.qt.prepare(TEXT_EMBED_DIM, &s.k[st_i * TEXT_EMBED_DIM..(st_i + ch) * TEXT_EMBED_DIM], ch);
+                    q8_mat_prepared::<TEXT_EMBED_DIM>(w, OFF_TEXT_PROJ_HID_W, FF, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
                     add_bias_bytes(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_TEXT_PROJ_HID_B);
                     silu_inplace(&mut s.ff_hid[..ch * FF]);
-                    q8_mat_prepared::<TEXT_EMBED_DIM, D>(w, OFF_TEXT_PROJ_RES_W, &s.qt, ch, &mut s.tmp[..ch * D]);
+                    q8_mat_prepared::<TEXT_EMBED_DIM>(w, OFF_TEXT_PROJ_RES_W, D, &s.qt, ch, &mut s.tmp[..ch * D]);
                     add_bias_bytes(&mut s.tmp[..ch * D], ch, D, w, OFF_TEXT_PROJ_RES_B);
-                    s.qt.prepare::<FF>(&s.ff_hid[..ch * FF], ch);
-                    q8_mat_prepared::<FF, D>(w, OFF_TEXT_PROJ_OUT_W, &s.qt, ch, &mut proj_out[st_i * D..(st_i + ch) * D]);
-                    add_bias_bytes(&mut proj_out[st_i * D..(st_i + ch) * D], ch, D, w, OFF_TEXT_PROJ_OUT_B);
-                    add_slice(&mut proj_out[st_i * D..(st_i + ch) * D], &s.tmp[..ch * D]);
+                    s.qt.prepare(FF, &s.ff_hid[..ch * FF], ch);
+                    let dst = &mut row_st[(1 + st_i) * D..(1 + st_i + ch) * D];
+                    q8_mat_prepared::<FF>(w, OFF_TEXT_PROJ_OUT_W, D, &s.qt, ch, dst);
+                    add_bias_bytes(dst, ch, D, w, OFF_TEXT_PROJ_OUT_B);
+                    add_slice(dst, &s.tmp[..ch * D]);
                     st_i += ch;
                 }
-                for k in 0..max_text_slots {
-                    if slot_vis[k] != 0 {
-                        row_st[(1 + k) * D..(2 + k) * D].copy_from_slice(&proj_out[k * D..(k + 1) * D]);
-                        meta.attn_mask[r * total_tokens + 1 + k] = 1;
-                    } else {
-                        row_st[(1 + k) * D..(2 + k) * D].copy_from_slice(&sentinel);
-                        meta.attn_mask[r * total_tokens + 1 + k] = 0;
-                    }
+                for k in 0..total_filled {
+                    meta.attn_mask[r * total_tokens + 1 + k] = 1;
+                }
+                for k in total_filled..max_text_slots {
+                    row_st[(1 + k) * D..(2 + k) * D].copy_from_slice(&sentinel);
+                    meta.attn_mask[r * total_tokens + 1 + k] = 0;
                 }
             } else {
                 // No filled slots: slot 0 visible as sentinel, rest hidden
@@ -1708,12 +2874,30 @@ fn run_front_stage(
             row_st[frame_slot * D..(frame_slot + 1) * D].fill(0.0);
         } else {
             let mut f_in = [0.0f32; FRAME_IN];
-            compute_frame_features(row_ctx, loc, scale, &mut f_in, &mut s.sort_buf);
-            fp16_mat_bias::<FRAME_IN, FF>(w, OFF_FRAME_HID_W, OFF_FRAME_HID_B, &f_in, 1, &mut s.ff_hid[..FF]);
+            match &mut frame_cache {
+                Some((cache, true)) => {
+                    f_in = cache[r];
+                    f_in[0] = -f_in[0];
+                    f_in[1] = -f_in[1];
+                }
+                Some((cache, false)) => {
+                    compute_frame_features(row_ctx, loc, scale, &mut f_in, &mut s.sort_buf);
+                    cache[r] = f_in;
+                }
+                None => {
+                    compute_frame_features(row_ctx, loc, scale, &mut f_in, &mut s.sort_buf);
+                }
+            }
+            fp16_mat_bias(w, OFF_FRAME_HID_W, OFF_FRAME_HID_B, FRAME_IN, FF, &f_in, 1, &mut s.ff_hid[..FF], false);
             silu_inplace(&mut s.ff_hid[..FF]);
-            fp16_mat_bias::<FF, D>(w, OFF_FRAME_OUT_W, OFF_FRAME_OUT_B, &s.ff_hid[..FF], 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D]);
-            fp16_mat_bias::<FRAME_IN, D>(w, OFF_FRAME_RES_W, OFF_FRAME_RES_B, &f_in, 1, &mut s.tmp[..D]);
-            add_slice(&mut row_st[frame_slot * D..(frame_slot + 1) * D], &s.tmp[..D]);
+            if IO_INNER_Q8 {
+                s.qt.prepare(FF, &s.ff_hid[..FF], 1);
+                q8_mat_prepared::<FF>(w, OFF_FRAME_OUT_W, D, &s.qt, 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D]);
+                add_bias_bytes(&mut row_st[frame_slot * D..(frame_slot + 1) * D], 1, D, w, OFF_FRAME_OUT_B);
+            } else {
+                fp16_mat_bias(w, OFF_FRAME_OUT_W, OFF_FRAME_OUT_B, FF, D, &s.ff_hid[..FF], 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D], false);
+            }
+            fp16_mat_bias(w, OFF_FRAME_RES_W, OFF_FRAME_RES_B, FRAME_IN, D, &f_in, 1, &mut row_st[frame_slot * D..(frame_slot + 1) * D], true);
         }
     }
 
@@ -1735,68 +2919,156 @@ fn run_front_stage(
 // --- Back Decode + Monotone Quantiles + AggregationHead (HAS_BACK) ---
 
 #[cfg(any(feature = "c3-mini", feature = "c3-small-back"))]
+const AGG_KV_CAP: usize = (3 + MAX_OUT_PATCHES) * D;
+
+#[cfg(any(feature = "c3-mini", feature = "c3-small-back"))]
+#[inline(never)]
 fn run_back_stage(
     w: &[u8],
     meta: &RunMeta,
     s: &mut Scratch,
+    q_lo: usize,
+    q_hi: usize,
     result_out: &mut [f32],
     agg_out: &mut [f32],
+    #[cfg(feature = "c3-mini")] fp32_4out: &[f32],
 ) {
+    #[cfg(not(feature = "c3-mini"))]
+    let fp32_4out: &[f32] = &[];
     let f = meta.num_out_patches;
     let horizon = meta.horizon;
     let n_targets = meta.n_targets;
-
-    // Normalize the f forecast tokens per target row (state already compacted to f tokens/row)
-    let mut norm_q = vec![0.0f32; Q * f * PATCH];
+    let h_full = f * PATCH;
+    let (q_lo, q_hi) = if meta.has_agg { (0, Q - 1) } else { (q_lo, q_hi) };
+    let q_cnt = q_hi - q_lo + 1;
+    let out_w = q_cnt * PATCH;
+    let med_rel = MEDIAN_IDX - q_lo;
+    let row_off = q_lo * PATCH;
 
     for r in 0..n_targets {
-        let mut f_norm = vec![0.0f32; f * D];
-        rms_norm_rows::<D>(w, OFF_FINAL_NORM, &s.state[r * f * D..(r + 1) * f * D], f, &mut f_norm);
+        // Normalize the f forecast tokens per target row into s.v[2 * AGG_KV_CAP .. 2 * AGG_KV_CAP + f * D]
+        let f_norm_off = 2 * AGG_KV_CAP;
+        rms_norm_rows::<D>(
+            w,
+            OFF_FINAL_NORM,
+            &s.state[r * f * D..(r + 1) * f * D],
+            f,
+            &mut s.v[f_norm_off..f_norm_off + f * D],
+        );
 
-        // output_patch_embedding (FP16 weights, SiLU) -> s.out_raw[..f * OUT_WIDTH]
+        // output_patch_embedding (FP16 weights, SiLU) + fused residual -> s.out_raw[..f * out_w]
         let mut pt = 0;
         while pt < f {
             let ch = (f - pt).min(TILE);
-            fp16_mat_bias::<D, FF>(w, OFF_OUT_HID_W, OFF_OUT_HID_B, &f_norm[pt * D..], ch, &mut s.ff_hid[..ch * FF]);
+            let fn_slice = &s.v[f_norm_off + pt * D..f_norm_off + (pt + ch) * D];
+            #[cfg(feature = "c3-mini")]
+            let (out_out_w, out_res_w) = (
+                &fp32_4out[FP32_OUT_OUT + row_off * FF..],
+                &fp32_4out[FP32_OUT_RES + row_off * D..],
+            );
+            #[cfg(not(feature = "c3-mini"))]
+            let (out_out_w, out_res_w) = (fp32_4out, fp32_4out);
+            if IO_INNER_Q8 {
+                s.qt.prepare(D, fn_slice, ch);
+                q8_mat_prepared::<D>(w, OFF_OUT_HID_W, FF, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
+                add_bias_bytes(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_OUT_HID_B);
+            } else {
+                fp16_mat_bias(w, OFF_OUT_HID_W, OFF_OUT_HID_B, D, FF, fn_slice, ch, &mut s.ff_hid[..ch * FF], false);
+            }
             silu_inplace(&mut s.ff_hid[..ch * FF]);
-            fp16_mat_bias::<FF, OUT_WIDTH>(w, OFF_OUT_OUT_W, OFF_OUT_OUT_B, &s.ff_hid[..ch * FF], ch, &mut s.out_raw[pt * OUT_WIDTH..]);
+            io_mat_bias(
+                w,
+                OFF_OUT_OUT_W + row_off * FF * 2,
+                OFF_OUT_OUT_B + row_off * 4,
+                out_out_w,
+                FF,
+                out_w,
+                &s.ff_hid[..ch * FF],
+                ch,
+                &mut s.out_raw[pt * out_w..],
+                false,
+            );
+            io_mat_bias(
+                w,
+                OFF_OUT_RES_W + row_off * D * 2,
+                OFF_OUT_RES_B + row_off * 4,
+                out_res_w,
+                D,
+                out_w,
+                fn_slice,
+                ch,
+                &mut s.out_raw[pt * out_w..],
+                true,
+            );
             pt += ch;
         }
-        let mut res_buf = vec![0.0f32; f * OUT_WIDTH];
-        fp16_mat_bias::<D, OUT_WIDTH>(w, OFF_OUT_RES_W, OFF_OUT_RES_B, &f_norm, f, &mut res_buf);
-        add_slice(&mut s.out_raw[..f * OUT_WIDTH], &res_buf);
 
-        // Rearrange (f, Q, P) -> (Q, f*P) and apply exact monotone softplus quantile head
-        let h_full = f * PATCH;
-        for step in 0..h_full {
-            let p = step / PATCH;
-            let j = step % PATCH;
-            let med = s.out_raw[p * OUT_WIDTH + MEDIAN_IDX * PATCH + j];
-            norm_q[MEDIAN_IDX * h_full + step] = med;
-            let mut acc = med;
-            for q in (MEDIAN_IDX + 1)..Q {
-                let raw = s.out_raw[p * OUT_WIDTH + q * PATCH + j];
-                acc += softplus(raw) * QUANTILE_INC_SCALE[q];
-                norm_q[q * h_full + step] = acc;
-            }
-            let mut acc_lo = med;
-            for q in (0..MEDIAN_IDX).rev() {
-                let raw = s.out_raw[p * OUT_WIDTH + q * PATCH + j];
-                acc_lo -= softplus(raw) * QUANTILE_INC_SCALE[q];
-                norm_q[q * h_full + step] = acc_lo;
+        // Rearrange (f, q_cnt, P) -> (q_cnt, f*P) in s.k[AGG_KV_CAP..] and apply exact monotone softplus quantile head
+        let norm_q = &mut s.k[AGG_KV_CAP..AGG_KV_CAP + q_cnt * h_full];
+        for p in 0..f {
+            let raw_base = p * out_w;
+            let dst_step_off = p * PATCH;
+            unsafe {
+                let rp = s.out_raw.as_ptr().add(raw_base);
+                let np = norm_q.as_mut_ptr().add(dst_step_off);
+                let m_src = rp.add(med_rel * PATCH);
+                let m_dst = np.add(med_rel * h_full);
+                let a0 = v128_load(m_src.cast());
+                let a1 = v128_load(m_src.add(4).cast());
+                let a2 = v128_load(m_src.add(8).cast());
+                let a3 = v128_load(m_src.add(12).cast());
+                v128_store(m_dst.cast(), a0);
+                v128_store(m_dst.add(4).cast(), a1);
+                v128_store(m_dst.add(8).cast(), a2);
+                v128_store(m_dst.add(12).cast(), a3);
+                let mut acc0 = a0;
+                let mut acc1 = a1;
+                let mut acc2 = a2;
+                let mut acc3 = a3;
+                for q in (MEDIAN_IDX + 1)..=q_hi {
+                    let rq = q - q_lo;
+                    let sc = f32x4_splat(QUANTILE_INC_SCALE[q]);
+                    let q_src = rp.add(rq * PATCH);
+                    let q_dst = np.add(rq * h_full);
+                    acc0 = f32x4_add(acc0, f32x4_mul(softplus_x4(v128_load(q_src.cast())), sc));
+                    acc1 = f32x4_add(acc1, f32x4_mul(softplus_x4(v128_load(q_src.add(4).cast())), sc));
+                    acc2 = f32x4_add(acc2, f32x4_mul(softplus_x4(v128_load(q_src.add(8).cast())), sc));
+                    acc3 = f32x4_add(acc3, f32x4_mul(softplus_x4(v128_load(q_src.add(12).cast())), sc));
+                    v128_store(q_dst.cast(), acc0);
+                    v128_store(q_dst.add(4).cast(), acc1);
+                    v128_store(q_dst.add(8).cast(), acc2);
+                    v128_store(q_dst.add(12).cast(), acc3);
+                }
+                let mut lo0 = a0;
+                let mut lo1 = a1;
+                let mut lo2 = a2;
+                let mut lo3 = a3;
+                for q in (q_lo..MEDIAN_IDX).rev() {
+                    let rq = q - q_lo;
+                    let sc = f32x4_splat(QUANTILE_INC_SCALE[q]);
+                    let q_src = rp.add(rq * PATCH);
+                    let q_dst = np.add(rq * h_full);
+                    lo0 = f32x4_sub(lo0, f32x4_mul(softplus_x4(v128_load(q_src.cast())), sc));
+                    lo1 = f32x4_sub(lo1, f32x4_mul(softplus_x4(v128_load(q_src.add(4).cast())), sc));
+                    lo2 = f32x4_sub(lo2, f32x4_mul(softplus_x4(v128_load(q_src.add(8).cast())), sc));
+                    lo3 = f32x4_sub(lo3, f32x4_mul(softplus_x4(v128_load(q_src.add(12).cast())), sc));
+                    v128_store(q_dst.cast(), lo0);
+                    v128_store(q_dst.add(4).cast(), lo1);
+                    v128_store(q_dst.add(8).cast(), lo2);
+                    v128_store(q_dst.add(12).cast(), lo3);
+                }
             }
         }
 
         let loc = meta.loc[r];
         let scale = meta.scale[r];
         let skip = meta.skip[r] != 0;
+        let dst = &mut result_out[r * Q * horizon..(r + 1) * Q * horizon];
 
-        // Optional AggregationHead (uses final_normed forecast_embeds and normalized norm_q)
+        // Optional AggregationHead (uses s.v[f_norm_off..] and s.k[AGG_KV_CAP..], pre-computes sinh into dst)
         if meta.has_agg {
             run_aggregation_head(
                 w,
-                &f_norm,
-                &norm_q,
                 f,
                 horizon,
                 &meta.agg_mask[..horizon],
@@ -1806,29 +3078,82 @@ fn run_back_stage(
                 skip,
                 s,
                 &mut agg_out[r * 3 * Q..(r + 1) * 3 * Q],
+                dst,
             );
         }
 
-        // Inverse InstanceNorm + exact cummax along Q -> result_out[r, q, step]
-        let dst = &mut result_out[r * Q * horizon..(r + 1) * Q * horizon];
-        for step in 0..horizon {
-            let mut prev = f32::NEG_INFINITY;
-            for q in 0..Q {
-                let z = norm_q[q * h_full + step];
-                let val = (if skip { z } else { z.sinh() }) * scale + loc;
-                let mono = if q == 0 || val >= prev { val } else { prev };
-                prev = mono;
-                dst[q * horizon + step] = mono;
+        // Inverse InstanceNorm + exact cummax along q_lo..=q_hi -> result_out[r, q, step]
+        let v_scale = f32x4_splat(scale);
+        let v_loc = f32x4_splat(loc);
+        let mut step = 0usize;
+        if meta.has_agg && !skip {
+            unsafe {
+                let dp = dst.as_mut_ptr();
+                while step + 4 <= horizon {
+                    let mut prev = f32x4_add(f32x4_mul(v128_load(dp.add(step).cast()), v_scale), v_loc);
+                    v128_store(dp.add(step).cast(), prev);
+                    for q in 1..Q {
+                        let p = dp.add(q * horizon + step);
+                        let val = f32x4_add(f32x4_mul(v128_load(p.cast()), v_scale), v_loc);
+                        prev = f32x4_max(prev, val);
+                        v128_store(p.cast(), prev);
+                    }
+                    step += 4;
+                }
+                while step < horizon {
+                    let mut prev = *dp.add(step) * scale + loc;
+                    *dp.add(step) = prev;
+                    for q in 1..Q {
+                        let p = dp.add(q * horizon + step);
+                        let val = *p * scale + loc;
+                        if val >= prev { prev = val; }
+                        *p = prev;
+                    }
+                    step += 1;
+                }
+            }
+        } else {
+            let norm_q = &s.k[AGG_KV_CAP..AGG_KV_CAP + q_cnt * h_full];
+            unsafe {
+                let np = norm_q.as_ptr();
+                let dp = dst.as_mut_ptr();
+                while step + 4 <= horizon {
+                    let z0 = v128_load(np.add(step).cast());
+                    let u0 = if skip { z0 } else { sinh_x4(z0) };
+                    let mut prev = f32x4_add(f32x4_mul(u0, v_scale), v_loc);
+                    v128_store(dp.add(q_lo * horizon + step).cast(), prev);
+                    for q in (q_lo + 1)..=q_hi {
+                        let rq = q - q_lo;
+                        let z = v128_load(np.add(rq * h_full + step).cast());
+                        let u = if skip { z } else { sinh_x4(z) };
+                        let val = f32x4_add(f32x4_mul(u, v_scale), v_loc);
+                        prev = f32x4_max(prev, val);
+                        v128_store(dp.add(q * horizon + step).cast(), prev);
+                    }
+                    step += 4;
+                }
+                while step < horizon {
+                    let z0 = *np.add(step);
+                    let mut prev = (if skip { z0 } else { z0.clamp(-87.0, 87.0).sinh() }) * scale + loc;
+                    *dp.add(q_lo * horizon + step) = prev;
+                    for q in (q_lo + 1)..=q_hi {
+                        let rq = q - q_lo;
+                        let z = *np.add(rq * h_full + step);
+                        let val = (if skip { z } else { z.clamp(-87.0, 87.0).sinh() }) * scale + loc;
+                        if val >= prev { prev = val; }
+                        *dp.add(q * horizon + step) = prev;
+                    }
+                    step += 1;
+                }
             }
         }
     }
 }
 
 #[cfg(any(feature = "c3-mini", feature = "c3-small-back"))]
+#[inline(never)]
 fn run_aggregation_head(
     w: &[u8],
-    forecast_embeds: &[f32], // [f, D]
-    norm_q: &[f32],          // [Q, f*PATCH]
     f: usize,
     horizon: usize,
     agg_mask: &[u8],
@@ -1837,7 +3162,8 @@ fn run_aggregation_head(
     scale: f32,
     skip: bool,
     s: &mut Scratch,
-    out_3q: &mut [f32], // [3, Q]: 0=sum, 1=max, 2=min
+    out_3q: &mut [f32],     // [3, Q]: 0=sum, 1=max, 2=min
+    result_dst: &mut [f32], // [Q, horizon]: pre-filled with sinh(norm_q) when !skip
 ) {
     let h_full = f * PATCH;
     let mut eff_mask = [0u8; MAX_HORIZON];
@@ -1850,139 +3176,233 @@ fn run_aggregation_head(
     }
     let ns_f = (num_steps.max(1)) as f32;
 
-    // 1. masked_aggregates on normalized per-step quantiles
+    // 1. masked_aggregates on normalized per-step quantiles (also caches sinh into result_dst)
     let mut per_mean = [0.0f32; Q];
     let mut per_max = [0.0f32; Q];
     let mut per_min = [0.0f32; Q];
-    for q in 0..Q {
-        if num_steps == 0 {
-            per_mean[q] = 0.0;
-            per_max[q] = 0.0;
-            per_min[q] = 0.0;
-        } else {
-            let mut sum_val = 0.0f64;
-            let mut mx = f32::NEG_INFINITY;
-            let mut mn = f32::INFINITY;
-            for t in 0..horizon {
-                if eff_mask[t] == 0 {
-                    continue;
+    {
+        let norm_q = &s.k[AGG_KV_CAP..AGG_KV_CAP + Q * h_full];
+        for q in 0..Q {
+            let nq_row = &norm_q[q * h_full..q * h_full + horizon];
+            if num_steps == 0 {
+                per_mean[q] = 0.0;
+                per_max[q] = 0.0;
+                per_min[q] = 0.0;
+                if !skip {
+                    let dst_row = &mut result_dst[q * horizon..(q + 1) * horizon];
+                    for t in 0..horizon {
+                        dst_row[t] = nq_row[t].clamp(-87.0, 87.0).sinh();
+                    }
                 }
-                let x = norm_q[q * h_full + t];
-                let v = if skip { x } else { x.clamp(-80.0, 80.0).sinh() };
-                sum_val += v as f64;
-                if x > mx { mx = x; }
-                if x < mn { mn = x; }
+            } else {
+                let mut sum_val = 0.0f64;
+                let mut mx = f32::NEG_INFINITY;
+                let mut mn = f32::INFINITY;
+                if !skip {
+                    let dst_row = &mut result_dst[q * horizon..(q + 1) * horizon];
+                    unsafe {
+                        let np = nq_row.as_ptr();
+                        let dp = dst_row.as_mut_ptr();
+                        let mut t = 0usize;
+                        while t + 4 <= horizon {
+                            v128_store(dp.add(t).cast(), sinh_x4(v128_load(np.add(t).cast())));
+                            t += 4;
+                        }
+                        while t < horizon {
+                            *dp.add(t) = (*np.add(t)).clamp(-87.0, 87.0).sinh();
+                            t += 1;
+                        }
+                    }
+                    for t in 0..horizon {
+                        if eff_mask[t] != 0 {
+                            let x = nq_row[t];
+                            let v = if x.abs() <= 80.0 { dst_row[t] } else { x.clamp(-80.0, 80.0).sinh() };
+                            sum_val += v as f64;
+                            if x > mx { mx = x; }
+                            if x < mn { mn = x; }
+                        }
+                    }
+                } else {
+                    for t in 0..horizon {
+                        if eff_mask[t] == 0 {
+                            continue;
+                        }
+                        let x = nq_row[t];
+                        sum_val += x as f64;
+                        if x > mx { mx = x; }
+                        if x < mn { mn = x; }
+                    }
+                }
+                let mean_v = (sum_val / (ns_f as f64)) as f32;
+                per_mean[q] = if skip { mean_v } else { mean_v.asinh() };
+                per_max[q] = mx;
+                per_min[q] = mn;
             }
-            let mean_v = (sum_val / (ns_f as f64)) as f32;
-            per_mean[q] = if skip { mean_v } else { mean_v.asinh() };
-            per_max[q] = mx;
-            per_min[q] = mn;
         }
     }
 
-    // 2. Build token_block inputs: [forecast_embeds(D), patched_mask(16), log1p(num_steps)(1), zero_pad]
+    // 2. Build token_block inputs in idle s.out_raw[..f * AGG_TOK_PAD]: [forecast_embeds(D), patched_mask(16), log1p(num_steps)(1), zero_pad]
     let log_steps = (num_steps as f32).ln_1p();
-    let mut tok_in = vec![0.0f32; f * AGG_TOK_PAD];
     let mut keep = [0u8; 3 + MAX_OUT_PATCHES];
     keep[0] = 1;
     keep[1] = 1;
     keep[2] = 1;
-    for p in 0..f {
-        let dst = &mut tok_in[p * AGG_TOK_PAD..(p + 1) * AGG_TOK_PAD];
-        dst[..D].copy_from_slice(&forecast_embeds[p * D..(p + 1) * D]);
-        let mut p_any = false;
-        for j in 0..PATCH {
-            let step = p * PATCH + j;
-            if step < horizon && eff_mask[step] != 0 {
-                dst[D + j] = 1.0;
-                p_any = true;
+    {
+        let (_, v_rest) = s.v.split_at_mut(AGG_KV_CAP);
+        let (hidden, f_norm_slice) = v_rest.split_at_mut(AGG_KV_CAP);
+        let tok_in = &mut s.out_raw[..f * AGG_TOK_PAD];
+        for p in 0..f {
+            let dst = &mut tok_in[p * AGG_TOK_PAD..(p + 1) * AGG_TOK_PAD];
+            dst[..D].copy_from_slice(&f_norm_slice[p * D..(p + 1) * D]);
+            let mut p_any = false;
+            for j in 0..PATCH {
+                let step = p * PATCH + j;
+                if step < horizon && eff_mask[step] != 0 {
+                    dst[D + j] = 1.0;
+                    p_any = true;
+                } else {
+                    dst[D + j] = 0.0;
+                }
+            }
+            dst[D + PATCH] = log_steps;
+            dst[D + PATCH + 1..AGG_TOK_PAD].fill(0.0);
+            keep[3 + p] = u8::from(p_any);
+        }
+
+        // token_block ResidualBlock(AGG_TOK_PAD -> FF -> D) -> hidden[(3..3+f)*D]
+        for q_i in 0..3 {
+            for j in 0..D {
+                hidden[q_i * D + j] = read_f32_le(w, OFF_AGG_QUERIES + (q_i * D + j) * 4);
             }
         }
-        dst[D + PATCH] = log_steps;
-        keep[3 + p] = u8::from(p_any);
-    }
-
-    // token_block ResidualBlock(AGG_TOK_PAD -> FF -> D)
-    let mut hidden = vec![0.0f32; (3 + f) * D];
-    for q_i in 0..3 {
-        for j in 0..D {
-            hidden[q_i * D + j] = read_f32_le(w, OFF_AGG_QUERIES + (q_i * D + j) * 4);
+        let mut pt = 0;
+        while pt < f {
+            let ch = (f - pt).min(TILE);
+            s.qt.prepare(AGG_TOK_PAD, &tok_in[pt * AGG_TOK_PAD..(pt + ch) * AGG_TOK_PAD], ch);
+            agg_q_mat_prepared::<AGG_TOK_PAD>(w, OFF_AGG_TOK_HID_W, FF, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
+            add_bias_bytes(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_AGG_TOK_HID_B);
+            silu_inplace(&mut s.ff_hid[..ch * FF]);
+            agg_q_mat_prepared::<AGG_TOK_PAD>(w, OFF_AGG_TOK_RES_W, D, &s.qt, ch, &mut s.tmp[..ch * D]);
+            add_bias_bytes(&mut s.tmp[..ch * D], ch, D, w, OFF_AGG_TOK_RES_B);
+            s.qt.prepare(FF, &s.ff_hid[..ch * FF], ch);
+            agg_q_mat_prepared::<FF>(w, OFF_AGG_TOK_OUT_W, D, &s.qt, ch, &mut hidden[(3 + pt) * D..(3 + pt + ch) * D]);
+            add_bias_bytes(&mut hidden[(3 + pt) * D..(3 + pt + ch) * D], ch, D, w, OFF_AGG_TOK_OUT_B);
+            add_slice(&mut hidden[(3 + pt) * D..(3 + pt + ch) * D], &s.tmp[..ch * D]);
+            pt += ch;
         }
-    }
-    let mut pt = 0;
-    while pt < f {
-        let ch = (f - pt).min(TILE);
-        s.qt.prepare::<AGG_TOK_PAD>(&tok_in[pt * AGG_TOK_PAD..(pt + ch) * AGG_TOK_PAD], ch);
-        agg_q_mat_prepared::<AGG_TOK_PAD, FF>(w, OFF_AGG_TOK_HID_W, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
-        add_bias_bytes(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_AGG_TOK_HID_B);
-        silu_inplace(&mut s.ff_hid[..ch * FF]);
-        agg_q_mat_prepared::<AGG_TOK_PAD, D>(w, OFF_AGG_TOK_RES_W, &s.qt, ch, &mut s.tmp[..ch * D]);
-        add_bias_bytes(&mut s.tmp[..ch * D], ch, D, w, OFF_AGG_TOK_RES_B);
-        s.qt.prepare::<FF>(&s.ff_hid[..ch * FF], ch);
-        agg_q_mat_prepared::<FF, D>(w, OFF_AGG_TOK_OUT_W, &s.qt, ch, &mut hidden[(3 + pt) * D..(3 + pt + ch) * D]);
-        add_bias_bytes(&mut hidden[(3 + pt) * D..(3 + pt + ch) * D], ch, D, w, OFF_AGG_TOK_OUT_B);
-        add_slice(&mut hidden[(3 + pt) * D..(3 + pt + ch) * D], &s.tmp[..ch * D]);
-        pt += ch;
     }
 
     // 3. Two layers of TimeSelfAttention(logn=False) + FeedForward
     let seq_len = 3 + f;
+    let n_active = keep[..seq_len].iter().filter(|&&m| m != 0).count();
+    let head_stride = n_active * HEAD_DIM;
     let mut pos_ids = [0i32; 3 + MAX_OUT_PATCHES];
     for i in 0..seq_len {
-        pos_ids[i] = (i as i32 - 2).max(0); // [0, 0, 0, 1, 2, ...] wait: check aggregation.py:105!
+        pos_ids[i] = (i as i32 - 2).max(0);
     }
-    // Exact check of aggregation.py:105: torch.arange(1 - 3, f + 1).clamp_min(0) = [-2,-1,0,1,...,f] -> [0,0,0,1,2,...,f]!
-    // YES! i=0->-2->0, i=1->-1->0, i=2->0->0, i=3->1, ..., i=3+p->p+1!
+    let k_heads = &mut s.k[..AGG_KV_CAP];
+    let (v_heads, v_rest) = s.v.split_at_mut(AGG_KV_CAP);
+    let (hidden, _) = v_rest.split_at_mut(AGG_KV_CAP);
     for pair in 0..2 {
         let aoff = OFF_AGG_LAYERS + pair * AGG_LAYER_STRIDE;
+        let n_q = if pair == 1 { 3 } else { seq_len };
+        let mut active_idx = 0usize;
         let mut t = 0;
         while t < seq_len {
             let ch = (seq_len - t).min(TILE);
             rms_norm_rows::<D>(w, aoff + A_ATTN_NORM, &hidden[t * D..(t + ch) * D], ch, &mut s.norm[..ch * D]);
-            s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-            agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_K, &s.qt, ch, &mut s.k[t * D..(t + ch) * D]);
-            agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_V, &s.qt, ch, &mut s.v[t * D..(t + ch) * D]);
-            for ti in t..(t + ch) {
-                let pos = pos_ids[ti];
+            s.qt.prepare(D, &s.norm[..ch * D], ch);
+            agg_q_mat_prepared::<D>(w, aoff + A_ATTN_K, D, &s.qt, ch, &mut s.tmp[..ch * D]);
+            let mut k_idx = active_idx;
+            for local in 0..ch {
+                let ti = t + local;
+                if keep[ti] == 0 {
+                    continue;
+                }
+                let tok = &mut s.tmp[local * D..(local + 1) * D];
                 for h in 0..HEADS {
-                    let kh = &mut s.k[ti * D + h * HEAD_DIM..ti * D + (h + 1) * HEAD_DIM];
-                    rms_norm_inplace_head(w, aoff + A_ATTN_KNORM, kh, 1.0);
-                    apply_time_rope_head(kh, pos, &s.speeds);
+                    rms_norm_inplace_head(w, aoff + A_ATTN_KNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
+                }
+                apply_time_rope_token(tok, pos_ids[ti], &s.rope_cos, &s.rope_sin, &s.speeds);
+                for h in 0..HEADS {
+                    let dst_off = h * head_stride + k_idx * HEAD_DIM;
+                    k_heads[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                }
+                k_idx += 1;
+            }
+            agg_q_mat_prepared::<D>(w, aoff + A_ATTN_V, D, &s.qt, ch, &mut s.tmp[..ch * D]);
+            let mut v_idx = active_idx;
+            for local in 0..ch {
+                let ti = t + local;
+                if keep[ti] == 0 {
+                    continue;
+                }
+                let tok = &s.tmp[local * D..(local + 1) * D];
+                for h in 0..HEADS {
+                    let dst_off = h * head_stride + v_idx * HEAD_DIM;
+                    v_heads[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                }
+                v_idx += 1;
+            }
+            if SINGLE_PASS_QKV || pair == 1 {
+                if t < n_q {
+                    let q_ch = (n_q - t).min(ch);
+                    let q_dst = &mut s.q_buf[t * D..(t + q_ch) * D];
+                    agg_q_mat_prepared::<D>(w, aoff + A_ATTN_Q, D, &s.qt, q_ch, q_dst);
+                    for qi in 0..q_ch {
+                        let tok = &mut q_dst[qi * D..(qi + 1) * D];
+                        for h in 0..HEADS {
+                            rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
+                        }
+                        apply_time_rope_token(tok, pos_ids[t + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
+                    }
                 }
             }
+            active_idx = k_idx;
             t += ch;
         }
-        let mut qi_base = 0;
-        while qi_base < seq_len {
-            let ch = (seq_len - qi_base).min(TILE);
-            rms_norm_rows::<D>(w, aoff + A_ATTN_NORM, &hidden[qi_base * D..(qi_base + ch) * D], ch, &mut s.norm[..ch * D]);
-            s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-            agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_Q, &s.qt, ch, &mut s.q[..ch * D]);
-            for qi in 0..ch {
-                let pos = pos_ids[qi_base + qi];
-                for h in 0..HEADS {
-                    let qh = &mut s.q[qi * D + h * HEAD_DIM..qi * D + (h + 1) * HEAD_DIM];
-                    rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, qh, 1.0);
-                    apply_time_rope_head(qh, pos, &s.speeds);
-                }
+        if SINGLE_PASS_QKV || pair == 1 {
+            sdpa_heads_hm_inplace(&mut s.q_buf[..n_q * D], k_heads, v_heads, n_q, n_active, &mut s.scores);
+            let mut qi_base = 0;
+            while qi_base < n_q {
+                let ch = (n_q - qi_base).min(TILE);
+                s.qt.prepare(D, &s.q_buf[qi_base * D..(qi_base + ch) * D], ch);
+                agg_q_mat_prepared::<D>(w, aoff + A_ATTN_O, D, &s.qt, ch, &mut s.tmp[..ch * D]);
+                add_slice(&mut hidden[qi_base * D..(qi_base + ch) * D], &s.tmp[..ch * D]);
+                qi_base += ch;
             }
-            sdpa_heads(&s.q[..ch * D], &s.k[..seq_len * D], &s.v[..seq_len * D], ch, seq_len, &keep[..seq_len], &mut s.norm[..ch * D], &mut s.scores);
-            s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-            agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_O, &s.qt, ch, &mut s.tmp[..ch * D]);
-            add_slice(&mut hidden[qi_base * D..(qi_base + ch) * D], &s.tmp[..ch * D]);
-            qi_base += ch;
+        } else {
+            let mut qi_base = 0;
+            while qi_base < n_q {
+                let ch = (n_q - qi_base).min(TILE);
+                rms_norm_rows::<D>(w, aoff + A_ATTN_NORM, &hidden[qi_base * D..(qi_base + ch) * D], ch, &mut s.norm[..ch * D]);
+                s.qt.prepare(D, &s.norm[..ch * D], ch);
+                agg_q_mat_prepared::<D>(w, aoff + A_ATTN_Q, D, &s.qt, ch, &mut s.q_buf[..ch * D]);
+                for qi in 0..ch {
+                    let tok = &mut s.q_buf[qi * D..(qi + 1) * D];
+                    for h in 0..HEADS {
+                        rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
+                    }
+                    apply_time_rope_token(tok, pos_ids[qi_base + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
+                }
+                sdpa_heads_hm_inplace(&mut s.q_buf[..ch * D], k_heads, v_heads, ch, n_active, &mut s.scores);
+                s.qt.prepare(D, &s.q_buf[..ch * D], ch);
+                agg_q_mat_prepared::<D>(w, aoff + A_ATTN_O, D, &s.qt, ch, &mut s.tmp[..ch * D]);
+                add_slice(&mut hidden[qi_base * D..(qi_base + ch) * D], &s.tmp[..ch * D]);
+                qi_base += ch;
+            }
         }
 
         // FeedForward
         let mut t = 0;
-        while t < seq_len {
-            let ch = (seq_len - t).min(TILE);
+        while t < n_q {
+            let ch = (n_q - t).min(TILE);
             rms_norm_rows::<D>(w, aoff + A_FF_NORM, &hidden[t * D..(t + ch) * D], ch, &mut s.norm[..ch * D]);
-            s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-            agg_q_mat_prepared::<D, FF>(w, aoff + A_FF_WI, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
+            s.qt.prepare(D, &s.norm[..ch * D], ch);
+            agg_q_mat_prepared::<D>(w, aoff + A_FF_WI, FF, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
             silu_inplace(&mut s.ff_hid[..ch * FF]);
-            s.qt.prepare::<FF>(&s.ff_hid[..ch * FF], ch);
-            agg_q_mat_prepared::<FF, D>(w, aoff + A_FF_WO, &s.qt, ch, &mut s.tmp[..ch * D]);
+            s.qt.prepare(FF, &s.ff_hid[..ch * FF], ch);
+            agg_q_mat_prepared::<FF>(w, aoff + A_FF_WO, D, &s.qt, ch, &mut s.tmp[..ch * D]);
             add_slice(&mut hidden[t * D..(t + ch) * D], &s.tmp[..ch * D]);
             t += ch;
         }
@@ -1990,15 +3410,13 @@ fn run_aggregation_head(
 
     // 4. final_layer_norm + output_block on the 3 query tokens -> corr [3, Q]
     rms_norm_rows::<D>(w, OFF_AGG_FINAL_NORM, &hidden[..3 * D], 3, &mut s.norm[..3 * D]);
-    s.qt.prepare::<D>(&s.norm[..3 * D], 3);
-    agg_q_mat_prepared::<D, FF>(w, OFF_AGG_OUT_HID_W, &s.qt, 3, &mut s.ff_hid[..3 * FF]);
+    s.qt.prepare(D, &s.norm[..3 * D], 3);
+    agg_q_mat_prepared::<D>(w, OFF_AGG_OUT_HID_W, FF, &s.qt, 3, &mut s.ff_hid[..3 * FF]);
     add_bias_bytes(&mut s.ff_hid[..3 * FF], 3, FF, w, OFF_AGG_OUT_HID_B);
     silu_inplace(&mut s.ff_hid[..3 * FF]);
     let mut corr = [0.0f32; 3 * Q];
-    let mut corr_res = [0.0f32; 3 * Q];
-    fp16_mat_bias::<FF, Q>(w, OFF_AGG_OUT_OUT_W, OFF_AGG_OUT_OUT_B, &s.ff_hid[..3 * FF], 3, &mut corr);
-    fp16_mat_bias::<D, Q>(w, OFF_AGG_OUT_RES_W, OFF_AGG_OUT_RES_B, &s.norm[..3 * D], 3, &mut corr_res);
-    add_slice(&mut corr, &corr_res);
+    fp16_mat_bias(w, OFF_AGG_OUT_OUT_W, OFF_AGG_OUT_OUT_B, FF, Q, &s.ff_hid[..3 * FF], 3, &mut corr, false);
+    fp16_mat_bias(w, OFF_AGG_OUT_RES_W, OFF_AGG_OUT_RES_B, D, Q, &s.norm[..3 * D], 3, &mut corr, true);
 
     // 5. Gated residual + clamp min <= mean <= max + inverse norm + sum=mean*num_steps + cummax
     let gate = 1.0 - 1.0 / ns_f;
@@ -2008,7 +3426,7 @@ fn run_aggregation_head(
         let max_p = per_max[q] + gate * softplus(corr[Q + q]);
         let min_p = per_min[q] - gate * softplus(corr[2 * Q + q]);
         mean_p = mean_p.max(min_p).min(max_p);
-        let unscale = |z: f32| -> f32 { (if skip { z } else { z.sinh() }) * scale + loc };
+        let unscale = |z: f32| -> f32 { (if skip { z } else { z.clamp(-87.0, 87.0).sinh() }) * scale + loc };
         let vals = [unscale(mean_p) * (num_steps as f32), unscale(max_p), unscale(min_p)];
         for a in 0..3 {
             let v = if q == 0 || vals[a] >= prev[a] { vals[a] } else { prev[a] };
@@ -2172,10 +3590,26 @@ struct State {
     // Back outputs
     result: Vec<f32>,
     agg_result: Vec<f32>,
+    tta_pos_buf: Vec<f32>,
+    q_lo: usize,
+    q_hi: usize,
+    #[cfg(feature = "c3-mini")]
+    group_ov_vals: Vec<i16>,
+    #[cfg(feature = "c3-mini")]
+    group_ov_scales: Vec<f32>,
+    #[cfg(feature = "c3-mini")]
+    fp32_4out_buf: Vec<f32>,
 }
 
-thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State {
+struct SyncCell(UnsafeCell<*mut State>);
+unsafe impl Sync for SyncCell {}
+
+static STATE: SyncCell = SyncCell(UnsafeCell::new(std::ptr::null_mut()));
+
+#[cold]
+#[inline(never)]
+fn init_state() -> *mut State {
+    Box::into_raw(Box::new(State {
         weights: Vec::new(),
         ready: false,
         scratch: Scratch::new(),
@@ -2191,7 +3625,29 @@ thread_local! {
         handoff_len: 0,
         result: if HAS_BACK { vec![0.0; Q * MAX_TARGET_HORIZON] } else { Vec::new() },
         agg_result: if HAS_BACK { vec![0.0; MAX_TARGETS * 3 * Q] } else { Vec::new() },
-    });
+        tta_pos_buf: if VARIANT_ID == 1 { vec![0.0; Q * MAX_TARGET_HORIZON] } else { Vec::new() },
+        q_lo: 0,
+        q_hi: Q - 1,
+        #[cfg(feature = "c3-mini")]
+        group_ov_vals: Vec::new(),
+        #[cfg(feature = "c3-mini")]
+        group_ov_scales: Vec::new(),
+        #[cfg(feature = "c3-mini")]
+        fp32_4out_buf: Vec::new(),
+    }))
+}
+
+#[inline(always)]
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    unsafe {
+        let cell = STATE.0.get();
+        let mut ptr = *cell;
+        if ptr.is_null() {
+            ptr = init_state();
+            *cell = ptr;
+        }
+        f(&mut *ptr)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2206,7 +3662,7 @@ pub extern "C" fn expected_weight_bytes() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn reserve_weights(size: usize) -> *mut u8 {
-    STATE.with_borrow_mut(|s| {
+    with_state(|s| {
         if size != TOTAL_BYTES || !s.weights.is_empty() {
             return std::ptr::null_mut();
         }
@@ -2217,7 +3673,7 @@ pub extern "C" fn reserve_weights(size: usize) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn finish_weights() -> i32 {
-    STATE.with_borrow_mut(|s| {
+    with_state(|s| {
         if s.ready || s.weights.len() != TOTAL_BYTES {
             return 0;
         }
@@ -2228,6 +3684,66 @@ pub extern "C" fn finish_weights() -> i32 {
         if vid != VARIANT_ID {
             return 0;
         }
+        #[cfg(feature = "c3-mini")]
+        {
+            let ng = D / 64;
+            let scales_bytes = D * ng * 2;
+            s.group_ov_vals = vec![0i16; NUM_LAYERS * D * D];
+            s.group_ov_scales = vec![0.0f32; NUM_LAYERS * D * ng];
+            s.fp32_4out_buf = vec![0.0f32; FP32_4OUT_TOTAL];
+            pack_fp16_to_fp32_4out(&s.weights, OFF_IN_HID_W, FF, IN_WIDTH, &mut s.fp32_4out_buf[FP32_IN_HID..FP32_IN_RES]);
+            pack_fp16_to_fp32_4out(&s.weights, OFF_IN_RES_W, D, IN_WIDTH, &mut s.fp32_4out_buf[FP32_IN_RES..FP32_OUT_OUT]);
+            pack_fp16_to_fp32_4out(&s.weights, OFF_OUT_OUT_W, OUT_WIDTH, FF, &mut s.fp32_4out_buf[FP32_OUT_OUT..FP32_OUT_RES]);
+            pack_fp16_to_fp32_4out(&s.weights, OFF_OUT_RES_W, OUT_WIDTH, D, &mut s.fp32_4out_buf[FP32_OUT_RES..FP32_4OUT_TOTAL]);
+            for li in 0..NUM_LAYERS {
+                let loff = OFF_LAYERS + li * LAYER_STRIDE;
+                let v_scales_base = loff + L_GRP_V;
+                let v_q_base = v_scales_base + scales_bytes;
+                let mut j0 = 0;
+                while j0 < D {
+                    let g = j0 / 64;
+                    for k in 0..D {
+                        let sc_off = v_scales_base + (k * ng + g) * 2;
+                        let sc_bits = u16::from_le_bytes(s.weights[sc_off..sc_off + 2].try_into().unwrap());
+                        let sc = f16_scale_to_f32(sc_bits);
+                        let q_off = v_q_base + k * D + j0;
+                        for c in 0..TILE {
+                            let qv = s.weights[q_off + c] as i8;
+                            s.scratch.ff_hid[c * D + k] = (qv as f32) * sc;
+                        }
+                    }
+                    s.scratch.qt.prepare(D, &s.scratch.ff_hid[..TILE * D], TILE);
+                    q8_mat_prepared::<D>(&s.weights, loff + L_GRP_O, D, &s.scratch.qt, TILE, &mut s.scratch.v[..TILE * D]);
+                    for c in 0..TILE {
+                        for r in 0..D {
+                            s.scratch.k[r * D + j0 + c] = s.scratch.v[c * D + r];
+                        }
+                    }
+                    j0 += TILE;
+                }
+                let ov_vals = &mut s.group_ov_vals[li * D * D..(li + 1) * D * D];
+                let ov_scales = &mut s.group_ov_scales[li * D * ng..(li + 1) * D * ng];
+                for r in 0..D {
+                    let row = &s.scratch.k[r * D..(r + 1) * D];
+                    for g in 0..ng {
+                        let grp = &row[g * 64..(g + 1) * 64];
+                        let mut mx = 0.0f32;
+                        for &v in grp {
+                            let a = v.abs();
+                            if a > mx {
+                                mx = a;
+                            }
+                        }
+                        let sc = mx / 4095.0;
+                        let inv = if sc > 0.0 { sc.recip() } else { 0.0 };
+                        ov_scales[r * ng + g] = sc;
+                        for j in 0..64 {
+                            ov_vals[r * D + g * 64 + j] = (grp[j] * inv).round().clamp(-4095.0, 4095.0) as i16;
+                        }
+                    }
+                }
+            }
+        }
         s.ready = true;
         1
     })
@@ -2235,42 +3751,42 @@ pub extern "C" fn finish_weights() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn context_ptr() -> *mut f32 {
-    STATE.with_borrow_mut(|s| s.context.as_mut_ptr())
+    with_state(|s| s.context.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn future_cov_ptr() -> *mut f32 {
-    STATE.with_borrow_mut(|s| s.future_cov.as_mut_ptr())
+    with_state(|s| s.future_cov.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn text_embeds_ptr() -> *mut f32 {
-    STATE.with_borrow_mut(|s| s.text_embeds.as_mut_ptr())
+    with_state(|s| s.text_embeds.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn text_counts_ptr() -> *mut u32 {
-    STATE.with_borrow_mut(|s| s.text_counts.as_mut_ptr())
+    with_state(|s| s.text_counts.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn row_tags_ptr() -> *mut i32 {
-    STATE.with_borrow_mut(|s| s.row_tags.as_mut_ptr())
+    with_state(|s| s.row_tags.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn scale_hints_ptr() -> *mut f32 {
-    STATE.with_borrow_mut(|s| s.scale_hints.as_mut_ptr())
+    with_state(|s| s.scale_hints.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn agg_mask_ptr() -> *mut u8 {
-    STATE.with_borrow_mut(|s| s.agg_mask.as_mut_ptr())
+    with_state(|s| s.agg_mask.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn handoff_ptr() -> *mut u8 {
-    STATE.with_borrow_mut(|s| s.handoff.as_mut_ptr())
+    with_state(|s| s.handoff.as_mut_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -2280,17 +3796,30 @@ pub extern "C" fn handoff_capacity() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn handoff_len() -> usize {
-    STATE.with_borrow(|s| s.handoff_len)
+    with_state(|s| s.handoff_len)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn result_ptr() -> *const f32 {
-    STATE.with_borrow(|s| s.result.as_ptr())
+    with_state(|s| s.result.as_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn agg_result_ptr() -> *const f32 {
-    STATE.with_borrow(|s| s.agg_result.as_ptr())
+    with_state(|s| s.agg_result.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn set_quantile_range(lo: usize, hi: usize) {
+    with_state(|s| {
+        if lo <= MEDIAN_IDX && hi >= MEDIAN_IDX && hi < Q {
+            s.q_lo = lo;
+            s.q_hi = hi;
+        } else {
+            s.q_lo = 0;
+            s.q_hi = Q - 1;
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2308,11 +3837,15 @@ pub extern "C" fn run_forecast(
         return 0;
     }
     #[cfg(any(feature = "c3-mini", feature = "c3-small-front"))]
-    STATE.with_borrow_mut(|st| {
+    with_state(|st| {
         if !st.ready {
             return 0;
         }
         let s = &mut *st;
+        #[cfg(feature = "c3-mini")]
+        let (q_lo, q_hi) = (s.q_lo, s.q_hi);
+        s.q_lo = 0;
+        s.q_hi = Q - 1;
         let ok = run_front_stage(
             &s.weights,
             n_rows,
@@ -2330,22 +3863,371 @@ pub extern "C" fn run_forecast(
             &s.agg_mask,
             &mut s.meta,
             &mut s.scratch,
+            #[cfg(feature = "c3-mini")]
+            &s.fp32_4out_buf,
         );
         if !ok {
             return 0;
         }
-        run_encoder_layers(&s.weights, &s.meta, &mut s.scratch);
         #[cfg(feature = "c3-mini")]
         {
-            run_back_stage(&s.weights, &s.meta, &mut s.scratch, &mut s.result, &mut s.agg_result);
-            let n_out = n_targets * Q * horizon;
-            return i32::from(s.result[..n_out].iter().all(|v| v.is_finite()));
+            run_encoder_layers(&s.weights, &s.meta, &mut s.scratch, &s.group_ov_vals, &s.group_ov_scales);
+            run_back_stage(&s.weights, &s.meta, &mut s.scratch, q_lo, q_hi, &mut s.result, &mut s.agg_result, &s.fp32_4out_buf);
+            let q_lo_eff = if has_agg != 0 { 0 } else { q_lo };
+            let q_hi_eff = if has_agg != 0 { Q - 1 } else { q_hi };
+            for r in 0..n_targets {
+                let r_base = r * Q * horizon;
+                for q in q_lo_eff..=q_hi_eff {
+                    if !s.result[r_base + q * horizon..r_base + (q + 1) * horizon].iter().all(|v| v.is_finite()) {
+                        return 0;
+                    }
+                }
+            }
+            return 1;
         }
         #[cfg(all(feature = "c3-small-front", not(feature = "c3-mini")))]
         {
+            run_encoder_layers(&s.weights, &s.meta, &mut s.scratch);
             s.handoff_len = serialize_handoff(&s.meta, &s.scratch.state, &mut s.handoff);
             return i32::from(s.handoff_len > 0);
         }
+    })
+}
+
+#[cfg(feature = "c3-mini")]
+fn repeat_interleave4(src: &[f32], dst: &mut [f32]) {
+    unsafe {
+        let dp = dst.as_mut_ptr();
+        for (i, &v) in src.iter().enumerate() {
+            v128_store(dp.add(i * 4).cast(), f32x4_splat(v));
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn negate_inplace_simd(x: &mut [f32]) {
+    let n = x.len();
+    let mut i = 0;
+    unsafe {
+        let xp = x.as_mut_ptr();
+        while i + 4 <= n {
+            let v = v128_load(xp.add(i).cast());
+            v128_store(xp.add(i).cast(), f32x4_neg(v));
+            i += 4;
+        }
+    }
+    while i < n {
+        x[i] = -x[i];
+        i += 1;
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn downsample4_rows_range(src: &[f32], dst: &mut [f32], q_lo: usize, q_hi: usize, horizon: usize) {
+    let pass_h = horizon * 4;
+    let quarter = f32x4_splat(0.25);
+    for q in q_lo..=q_hi {
+        let sp = unsafe { src.as_ptr().add(q * pass_h) };
+        let dp = unsafe { dst.as_mut_ptr().add(q * horizon) };
+        let mut t = 0;
+        unsafe {
+            while t + 4 <= horizon {
+                let s = sp.add(t * 4);
+                let v0 = v128_load(s.cast());
+                let v1 = v128_load(s.add(4).cast());
+                let v2 = v128_load(s.add(8).cast());
+                let v3 = v128_load(s.add(12).cast());
+                let sums = hsum4_f32x4(v0, v1, v2, v3);
+                v128_store(dp.add(t).cast(), f32x4_mul(sums, quarter));
+                t += 4;
+            }
+            while t < horizon {
+                let s = t * 4;
+                *dp.add(t) = 0.25 * (*sp.add(s) + *sp.add(s + 1) + *sp.add(s + 2) + *sp.add(s + 3));
+                t += 1;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn downsample4_inplace(buf: &mut [f32], n_targets: usize, q_lo: usize, q_hi: usize, horizon: usize) {
+    let pass_h = horizon * 4;
+    let quarter = f32x4_splat(0.25);
+    let bp = buf.as_mut_ptr();
+    for r_t in 0..n_targets {
+        let r_pass = r_t * Q * pass_h;
+        let r_dst = r_t * Q * horizon;
+        for q in q_lo..=q_hi {
+            unsafe {
+                let sp = bp.add(r_pass + q * pass_h);
+                let dp = bp.add(r_dst + q * horizon);
+                let mut t = 0;
+                while t + 4 <= horizon {
+                    let s = sp.add(t * 4);
+                    let v0 = v128_load(s.cast());
+                    let v1 = v128_load(s.add(4).cast());
+                    let v2 = v128_load(s.add(8).cast());
+                    let v3 = v128_load(s.add(12).cast());
+                    let sums = hsum4_f32x4(v0, v1, v2, v3);
+                    v128_store(dp.add(t).cast(), f32x4_mul(sums, quarter));
+                    t += 4;
+                }
+                while t < horizon {
+                    let s = t * 4;
+                    *dp.add(t) = 0.25 * (*sp.add(s) + *sp.add(s + 1) + *sp.add(s + 2) + *sp.add(s + 3));
+                    t += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "c3-mini")]
+fn mirror_avg_target(
+    pos: &[f32],
+    neg: &[f32],
+    dst: &mut [f32],
+    q_lo: usize,
+    q_hi: usize,
+    horizon: usize,
+    do_upsample: bool,
+) {
+    let pass_h = if do_upsample { horizon * 4 } else { horizon };
+    let half = f32x4_splat(0.5);
+    let eighth = f32x4_splat(0.125);
+    for q in q_lo..=q_hi {
+        let mq = Q - 1 - q;
+        unsafe {
+            let pp = pos.as_ptr().add(q * pass_h);
+            let np = neg.as_ptr().add(mq * pass_h);
+            let dp = dst.as_mut_ptr().add(q * horizon);
+            let mut t = 0;
+            if do_upsample {
+                while t + 4 <= horizon {
+                    let s = t * 4;
+                    let d0 = f32x4_sub(v128_load(pp.add(s).cast()), v128_load(np.add(s).cast()));
+                    let d1 = f32x4_sub(v128_load(pp.add(s + 4).cast()), v128_load(np.add(s + 4).cast()));
+                    let d2 = f32x4_sub(v128_load(pp.add(s + 8).cast()), v128_load(np.add(s + 8).cast()));
+                    let d3 = f32x4_sub(v128_load(pp.add(s + 12).cast()), v128_load(np.add(s + 12).cast()));
+                    let sums = hsum4_f32x4(d0, d1, d2, d3);
+                    v128_store(dp.add(t).cast(), f32x4_mul(sums, eighth));
+                    t += 4;
+                }
+                while t < horizon {
+                    let s = t * 4;
+                    let sum = (*pp.add(s) - *np.add(s))
+                        + (*pp.add(s + 1) - *np.add(s + 1))
+                        + (*pp.add(s + 2) - *np.add(s + 2))
+                        + (*pp.add(s + 3) - *np.add(s + 3));
+                    *dp.add(t) = 0.125 * sum;
+                    t += 1;
+                }
+            } else {
+                while t + 4 <= horizon {
+                    let pv = v128_load(pp.add(t).cast());
+                    let nv = v128_load(np.add(t).cast());
+                    v128_store(dp.add(t).cast(), f32x4_mul(f32x4_sub(pv, nv), half));
+                    t += 4;
+                }
+                while t < horizon {
+                    *dp.add(t) = 0.5 * (*pp.add(t) - *np.add(t));
+                    t += 1;
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn run_forecast_accurate(
+    n_rows: usize,
+    n_targets: usize,
+    ctx_len: usize,
+    horizon: usize,
+) -> i32 {
+    #[cfg(not(feature = "c3-mini"))]
+    {
+        let _ = (n_rows, n_targets, ctx_len, horizon);
+        return 0;
+    }
+    #[cfg(feature = "c3-mini")]
+    with_state(|st| {
+        if !st.ready {
+            return 0;
+        }
+        let s = &mut *st;
+        let raw_lo = s.q_lo;
+        let raw_hi = s.q_hi;
+        s.q_lo = 0;
+        s.q_hi = Q - 1;
+        if !(1..=MAX_ROWS).contains(&n_rows)
+            || !(1..=MAX_TARGETS).contains(&n_targets)
+            || n_targets > n_rows
+            || !(1..=MAX_CONTEXT).contains(&ctx_len)
+            || !(1..=MAX_HORIZON).contains(&horizon)
+            || n_targets * horizon > MAX_TARGET_HORIZON
+        {
+            return 0;
+        }
+        let q_lo = raw_lo.min(Q - 1 - raw_hi).min(MEDIAN_IDX);
+        let q_hi = raw_hi.max(Q - 1 - raw_lo).max(MEDIAN_IDX);
+
+        let mut floored = [false; MAX_TARGETS];
+        for r in 0..n_targets {
+            let row = &s.context[r * ctx_len..(r + 1) * ctx_len];
+            let mut mn = f32::INFINITY;
+            for &v in row {
+                if v.is_finite() && v < mn {
+                    mn = v;
+                }
+            }
+            floored[r] = mn == 0.0;
+        }
+
+        let mut max_len = 0usize;
+        for r in 0..n_rows {
+            let row = &s.context[r * ctx_len..(r + 1) * ctx_len];
+            if let Some(first_obs) = row.iter().position(|v| v.is_finite()) {
+                let len = ctx_len - first_obs;
+                if len > max_len {
+                    max_len = len;
+                }
+            }
+        }
+
+        let keep = ctx_len.min(1024);
+        let up_ctx = keep * 4;
+        let up_hor = horizon * 4;
+        let up_tokens = 4 + up_ctx.div_ceil(PATCH) + up_hor.div_ceil(PATCH);
+        let do_upsample = (up_hor <= MAX_HORIZON)
+            && (n_targets * up_hor <= MAX_TARGET_HORIZON)
+            && (max_len > 0 && max_len <= 1024)
+            && (up_tokens <= MAX_TOKENS)
+            && (n_rows * up_tokens <= MAX_ROW_TOKENS)
+            && (n_rows * up_ctx <= s.context.len())
+            && (n_rows * up_hor <= s.future_cov.len());
+
+        let (pass_ctx_len, pass_horizon) = if do_upsample {
+            let src_start = ctx_len - keep;
+            for r in 0..n_rows {
+                let src = &s.context[r * ctx_len + src_start..(r + 1) * ctx_len];
+                s.scratch.k[r * keep..(r + 1) * keep].copy_from_slice(src);
+                let fut_src = &s.future_cov[r * horizon..(r + 1) * horizon];
+                s.scratch.v[r * horizon..(r + 1) * horizon].copy_from_slice(fut_src);
+            }
+            repeat_interleave4(&s.scratch.k[..n_rows * keep], &mut s.context[..n_rows * up_ctx]);
+            repeat_interleave4(&s.scratch.v[..n_rows * horizon], &mut s.future_cov[..n_rows * up_hor]);
+            (up_ctx, up_hor)
+        } else {
+            (ctx_len, horizon)
+        };
+
+        let mut frame_cache = [[0.0f32; FRAME_IN]; MAX_ROWS];
+        let ok_pos = run_front_stage_inner(
+            &s.weights,
+            n_rows,
+            n_targets,
+            pass_ctx_len,
+            pass_horizon,
+            false,
+            false,
+            &s.context,
+            &s.future_cov,
+            &s.text_embeds,
+            &s.text_counts,
+            &s.row_tags,
+            &s.scale_hints,
+            &s.agg_mask,
+            &mut s.meta,
+            &mut s.scratch,
+            Some((&mut frame_cache, false)),
+            do_upsample,
+            &s.fp32_4out_buf,
+        );
+        if !ok_pos {
+            return 0;
+        }
+        run_encoder_layers(&s.weights, &s.meta, &mut s.scratch, &s.group_ov_vals, &s.group_ov_scales);
+        run_back_stage(&s.weights, &s.meta, &mut s.scratch, q_lo, q_hi, &mut s.result, &mut s.agg_result, &s.fp32_4out_buf);
+
+        let all_floored = floored[..n_targets].iter().all(|&f| f);
+        let n_out_final = n_targets * Q * horizon;
+        if all_floored {
+            if do_upsample {
+                downsample4_inplace(&mut s.result, n_targets, q_lo, q_hi, horizon);
+            }
+            for r in 0..n_targets {
+                let r_base = r * Q * horizon;
+                for q in q_lo..=q_hi {
+                    if !s.result[r_base + q * horizon..r_base + (q + 1) * horizon].iter().all(|v| v.is_finite()) {
+                        return 0;
+                    }
+                }
+            }
+            return 1;
+        }
+
+        let n_out_pass = n_targets * Q * pass_horizon;
+        s.tta_pos_buf[..n_out_pass].copy_from_slice(&s.result[..n_out_pass]);
+        negate_inplace_simd(&mut s.context[..n_rows * pass_ctx_len]);
+        negate_inplace_simd(&mut s.future_cov[..n_rows * pass_horizon]);
+
+        let ok_neg = run_front_stage_inner(
+            &s.weights,
+            n_rows,
+            n_targets,
+            pass_ctx_len,
+            pass_horizon,
+            false,
+            false,
+            &s.context,
+            &s.future_cov,
+            &s.text_embeds,
+            &s.text_counts,
+            &s.row_tags,
+            &s.scale_hints,
+            &s.agg_mask,
+            &mut s.meta,
+            &mut s.scratch,
+            Some((&mut frame_cache, true)),
+            do_upsample,
+            &s.fp32_4out_buf,
+        );
+        if !ok_neg {
+            return 0;
+        }
+        run_encoder_layers(&s.weights, &s.meta, &mut s.scratch, &s.group_ov_vals, &s.group_ov_scales);
+        run_back_stage(&s.weights, &s.meta, &mut s.scratch, q_lo, q_hi, &mut s.result, &mut s.agg_result, &s.fp32_4out_buf);
+
+        let pass_stride = Q * pass_horizon;
+        let dst_stride = Q * horizon;
+        for r in 0..n_targets {
+            let p_slice = &s.tta_pos_buf[r * pass_stride..(r + 1) * pass_stride];
+            let d_slice = &mut s.scratch.v[r * dst_stride..(r + 1) * dst_stride];
+            if floored[r] {
+                if do_upsample {
+                    downsample4_rows_range(p_slice, d_slice, q_lo, q_hi, horizon);
+                } else {
+                    d_slice[q_lo * horizon..(q_hi + 1) * horizon]
+                        .copy_from_slice(&p_slice[q_lo * horizon..(q_hi + 1) * horizon]);
+                }
+            } else {
+                let n_slice = &s.result[r * pass_stride..(r + 1) * pass_stride];
+                mirror_avg_target(p_slice, n_slice, d_slice, q_lo, q_hi, horizon, do_upsample);
+            }
+        }
+        for r in 0..n_targets {
+            let r_base = r * Q * horizon;
+            let lo_off = r_base + q_lo * horizon;
+            let hi_off = r_base + (q_hi + 1) * horizon;
+            s.result[lo_off..hi_off].copy_from_slice(&s.scratch.v[lo_off..hi_off]);
+            if !s.result[lo_off..hi_off].iter().all(|v| v.is_finite()) {
+                return 0;
+            }
+        }
+        let _ = n_out_final;
+        1
     })
 }
 
@@ -2357,7 +4239,7 @@ pub extern "C" fn run_back(handoff_bytes: usize) -> i32 {
         return 0;
     }
     #[cfg(all(feature = "c3-small-back", not(feature = "c3-mini"), not(feature = "c3-small-front")))]
-    STATE.with_borrow_mut(|st| {
+    with_state(|st| {
         if !st.ready {
             return 0;
         }
@@ -2366,7 +4248,7 @@ pub extern "C" fn run_back(handoff_bytes: usize) -> i32 {
             return 0;
         }
         run_encoder_layers(&s.weights, &s.meta, &mut s.scratch);
-        run_back_stage(&s.weights, &s.meta, &mut s.scratch, &mut s.result, &mut s.agg_result);
+        run_back_stage(&s.weights, &s.meta, &mut s.scratch, 0, Q - 1, &mut s.result, &mut s.agg_result);
         let n_out = s.meta.n_targets * Q * s.meta.horizon;
         i32::from(s.result[..n_out].iter().all(|v| v.is_finite()))
     })

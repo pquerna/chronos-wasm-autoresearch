@@ -4,13 +4,16 @@ const MAX_ARTIFACT = 108 * 1024 * 1024;
 const ARTIFACT_CHUNK = 128 * 1024;
 const MAX_PENDING = 16;
 
-const MAX_ROWS = 16;
+const MAX_ROWS = 8;
 const MAX_TARGETS = 4;
 const MAX_CONTEXT = 8192;
 const MAX_HORIZON = 1024;
 const MAX_TARGET_HORIZON = 1024;
-const MAX_TEXT_SLOTS = 64;
-const MAX_TOTAL_TEXT_VECS = 256;
+const PATCH = 16;
+const MAX_TEXT_SLOTS = 42;
+const MAX_TOKENS = 621;
+const MAX_ROW_TOKENS = 768;
+const MAX_TOTAL_TEXT_VECS = 96;
 const TEXT_EMBED_DIM = 1024;
 const Q_COUNT = 103;
 const UPSAMPLING_FACTOR = 4;
@@ -28,6 +31,7 @@ export const QUANTILES_103 = Object.freeze([
 ]);
 
 export const DEFAULT_QUANTILES = Object.freeze([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]);
+const QUANTILE_INDEX_MAP = new Map(QUANTILES_103.map((v, i) => [v, i]));
 
 export const STATEMENT_TYPES = Object.freeze([
   'spike',
@@ -90,8 +94,30 @@ function decodeBase64F16(b64, expectedCount) {
   return out;
 }
 
-function isValidNumberOrNull(v) {
-  return v === null || (typeof v === 'number' && Number.isFinite(Math.fround(v)));
+function parseFloat32Row(row, expectedLen, errMsg, requireObserved) {
+  if (!Array.isArray(row) || row.length !== expectedLen) {
+    throw new InputError(errMsg);
+  }
+  const out = new Float32Array(expectedLen);
+  let hasObs = false;
+  for (let i = 0; i < expectedLen; i++) {
+    const v = row[i];
+    if (v === null) {
+      out[i] = NaN;
+    } else if (typeof v === 'number') {
+      out[i] = v;
+      if (!Number.isFinite(out[i])) {
+        throw new InputError(errMsg);
+      }
+      hasObs = true;
+    } else {
+      throw new InputError(errMsg);
+    }
+  }
+  if (requireObserved && !hasObs) {
+    throw new InputError(errMsg);
+  }
+  return out;
 }
 
 function normalizeRatios(sentence) {
@@ -376,6 +402,17 @@ function parseSteering(raw, baseRows, nTargets, horizon) {
   return {kind: 'ai_statements', statements, scale};
 }
 
+function assertTokenBudget(nRows, ctxLen, horizon, maxTextSlots = 1) {
+  const c = Math.ceil(ctxLen / PATCH);
+  const f = Math.ceil(horizon / PATCH);
+  const totalTokens = 3 + maxTextSlots + c + f;
+  if (totalTokens > MAX_TOKENS || nRows * totalTokens > MAX_ROW_TOKENS) {
+    throw new InputError(
+      `Token budget exceeded: rows=${nRows}, tokens_per_row=${totalTokens} (max ${MAX_TOKENS}, max total ${MAX_ROW_TOKENS})`,
+    );
+  }
+}
+
 const ALLOWED_KEYS = new Set([
   'history',
   'series',
@@ -434,67 +471,83 @@ async function readForecastInput(request) {
     throw new InputError(`horizon must be an integer in [1, ${MAX_HORIZON}]`);
   }
 
-  let seriesRows;
+  let contextRows;
+  let ctxLen;
+  let nTargets;
   let isUnivariateShorthand = false;
   if (data.history !== undefined && data.series !== undefined) {
     throw new InputError('Provide either history or series, not both');
   } else if (data.history !== undefined) {
     isUnivariateShorthand = true;
-    if (!Array.isArray(data.history) || data.history.length < 1 || data.history.length > MAX_CONTEXT ||
-        !data.history.every(isValidNumberOrNull) || !data.history.some(v => v !== null)) {
+    if (!Array.isArray(data.history) || data.history.length < 1 || data.history.length > MAX_CONTEXT) {
       throw new InputError(`history must contain 1–${MAX_CONTEXT} finite float32 values (with at least one observed value)`);
     }
-    seriesRows = [data.history];
+    ctxLen = data.history.length;
+    nTargets = data.targets === undefined ? 1 : data.targets;
+    if (!Number.isInteger(nTargets) || nTargets !== 1) {
+      throw new InputError('targets must be an integer in [1, 1]');
+    }
+    if (nTargets * horizon > MAX_TARGET_HORIZON) {
+      throw new InputError(`targets * horizon (${nTargets * horizon}) exceeds ${MAX_TARGET_HORIZON}`);
+    }
+    contextRows = [
+      parseFloat32Row(
+        data.history,
+        ctxLen,
+        `history must contain 1–${MAX_CONTEXT} finite float32 values (with at least one observed value)`,
+        true,
+      ),
+    ];
   } else if (data.series !== undefined) {
     if (!Array.isArray(data.series) || data.series.length < 1 || data.series.length > MAX_ROWS) {
       throw new InputError(`series must be an array of 1–${MAX_ROWS} rows`);
     }
-    const ctxLen = Array.isArray(data.series[0]) ? data.series[0].length : 0;
+    const nRows = data.series.length;
+    ctxLen = Array.isArray(data.series[0]) ? data.series[0].length : 0;
     if (ctxLen < 1 || ctxLen > MAX_CONTEXT) {
       throw new InputError(`Each series row must contain 1–${MAX_CONTEXT} values`);
     }
-    for (let r = 0; r < data.series.length; r++) {
-      const row = data.series[r];
-      if (!Array.isArray(row) || row.length !== ctxLen || !row.every(isValidNumberOrNull)) {
-        throw new InputError(`series[${r}] must contain ${ctxLen} finite float32 values or nulls`);
-      }
+    nTargets = data.targets === undefined ? 1 : data.targets;
+    if (!Number.isInteger(nTargets) || nTargets < 1 || nTargets > Math.min(MAX_TARGETS, nRows)) {
+      throw new InputError(`targets must be an integer in [1, ${Math.min(MAX_TARGETS, nRows)}]`);
     }
-    seriesRows = data.series;
+    if (nTargets * horizon > MAX_TARGET_HORIZON) {
+      throw new InputError(`targets * horizon (${nTargets * horizon}) exceeds ${MAX_TARGET_HORIZON}`);
+    }
+    contextRows = new Array(nRows);
+    for (let r = 0; r < nRows; r++) {
+      contextRows[r] = parseFloat32Row(
+        data.series[r],
+        ctxLen,
+        r < nTargets
+          ? `series[${r}] must contain ${ctxLen} finite float32 values or nulls (with at least one observed value)`
+          : `series[${r}] must contain ${ctxLen} finite float32 values or nulls`,
+        r < nTargets,
+      );
+    }
   } else {
     throw new InputError('Provide history or series, plus horizon');
   }
 
-  const ctxLen = seriesRows[0].length;
-  const nTargets = data.targets === undefined ? 1 : data.targets;
-  if (!Number.isInteger(nTargets) || nTargets < 1 || nTargets > Math.min(MAX_TARGETS, seriesRows.length)) {
-    throw new InputError(`targets must be an integer in [1, ${Math.min(MAX_TARGETS, seriesRows.length)}]`);
-  }
-  if (nTargets * horizon > MAX_TARGET_HORIZON) {
-    throw new InputError(`targets * horizon (${nTargets * horizon}) exceeds ${MAX_TARGET_HORIZON}`);
-  }
-  for (let r = 0; r < nTargets; r++) {
-    if (!seriesRows[r].some(v => v !== null)) {
-      throw new InputError(`Target row ${r} must contain at least one observed value`);
+  const nRows = contextRows.length;
+  let futureCov = null;
+  const fcInput = data.future_covariates;
+  if (fcInput !== undefined && fcInput !== null) {
+    if (!Array.isArray(fcInput) || fcInput.length > nRows) {
+      throw new InputError(`future_covariates must be an array of up to ${nRows} rows`);
     }
-  }
-
-  const futureCov = Array.from({length: seriesRows.length}, () => {
-    const a = new Float32Array(horizon);
-    a.fill(NaN);
-    return a;
-  });
-  if (data.future_covariates !== undefined && data.future_covariates !== null) {
-    if (!Array.isArray(data.future_covariates) || data.future_covariates.length > seriesRows.length) {
-      throw new InputError(`future_covariates must be an array of up to ${seriesRows.length} rows`);
-    }
-    for (let r = 0; r < data.future_covariates.length; r++) {
-      const fc = data.future_covariates[r];
-      if (fc === null || fc === undefined) continue;
-      if (!Array.isArray(fc) || fc.length !== horizon || !fc.every(isValidNumberOrNull)) {
-        throw new InputError(`future_covariates[${r}] must be null or an array of ${horizon} finite numbers/nulls`);
-      }
-      for (let t = 0; t < horizon; t++) {
-        futureCov[r][t] = fc[t] === null ? NaN : fc[t];
+    futureCov = new Array(nRows);
+    for (let r = 0; r < nRows; r++) {
+      const fc = r < fcInput.length ? fcInput[r] : null;
+      if (fc === null || fc === undefined) {
+        futureCov[r] = null;
+      } else {
+        futureCov[r] = parseFloat32Row(
+          fc,
+          horizon,
+          `future_covariates[${r}] must be null or an array of ${horizon} finite numbers/nulls`,
+          false,
+        );
       }
     }
   }
@@ -506,7 +559,23 @@ async function readForecastInput(request) {
 
   const quantiles = parseQuantiles(data.quantiles);
   const aggMask = parseAggregation(data.aggregation, horizon);
-  const steering = parseSteering(data.steering, seriesRows.length, nTargets, horizon);
+  const steering = parseSteering(data.steering, nRows, nTargets, horizon);
+
+  let totalRows = nRows;
+  let maxTextSlots = 1;
+  if (steering) {
+    if (steering.kind === 'preembedded') {
+      const anyTags = steering.rowTags.some(tag => tag >= 0);
+      for (const embeds of steering.rowEmbeds) {
+        const cnt = embeds.length / TEXT_EMBED_DIM;
+        maxTextSlots = Math.max(maxTextSlots, cnt + (anyTags ? 1 : 0));
+      }
+    } else if (steering.kind === 'ai_statements') {
+      totalRows += steering.statements.length;
+      maxTextSlots = 2;
+    }
+  }
+  assertTokenBudget(totalRows, ctxLen, horizon, maxTextSlots);
 
   const clipNonnegative = data.clip_nonnegative ?? false;
   const snapIntegers = data.snap_integers ?? false;
@@ -514,7 +583,6 @@ async function readForecastInput(request) {
     throw new InputError('clip_nonnegative and snap_integers must be booleans');
   }
 
-  const contextRows = seriesRows.map(row => Float32Array.from(row, v => (v === null ? NaN : v)));
   return {
     contextRows,
     futureCov,
@@ -586,7 +654,7 @@ async function resolveSteering(input, env) {
 
   const baseN = contextRows.length;
   const allContext = [...contextRows];
-  const allFuture = [...futureCov];
+  const allFuture = futureCov ? [...futureCov] : new Array(baseN).fill(null);
   let texts;
   let rowTags;
   const rowHints = Array.from({length: baseN}, () => []);
@@ -720,87 +788,256 @@ async function resolveSteering(input, env) {
   };
 }
 
-function interpolateQuantile(q103, qTarget) {
-  if (qTarget <= QUANTILES_103[0]) return q103[0];
-  if (qTarget >= QUANTILES_103[Q_COUNT - 1]) return q103[Q_COUNT - 1];
+function findExactQuantileIdx(q) {
+  const hit = QUANTILE_INDEX_MAP.get(q);
+  if (hit !== undefined) return hit;
   let lo = 0;
   let hi = Q_COUNT - 1;
-  while (lo + 1 < hi) {
+  while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (QUANTILES_103[mid] <= qTarget) lo = mid;
-    else hi = mid;
+    const v = QUANTILES_103[mid];
+    if (Math.abs(v - q) < 1e-9) return mid;
+    if (v < q) lo = mid + 1;
+    else hi = mid - 1;
   }
-  const ql = QUANTILES_103[lo];
-  const qh = QUANTILES_103[hi];
-  if (qTarget === ql || ql === qh) return q103[lo];
-  if (qTarget === qh) return q103[hi];
-  const w = (qTarget - ql) / (qh - ql);
-  return q103[lo] + w * (q103[hi] - q103[lo]);
+  return -1;
+}
+
+function compileQuantileBrackets(requested) {
+  const nReq = requested.length;
+  const loIdx = new Int32Array(nReq);
+  const hiIdx = new Int32Array(nReq);
+  const weights = new Float64Array(nReq);
+  let qLo = 51;
+  let qHi = 51;
+  for (let k = 0; k < nReq; k++) {
+    const qTarget = requested[k];
+    const exact = findExactQuantileIdx(qTarget);
+    if (exact >= 0) {
+      loIdx[k] = exact;
+      hiIdx[k] = exact;
+      weights[k] = 0;
+      if (exact < qLo) qLo = exact;
+      if (exact > qHi) qHi = exact;
+      continue;
+    }
+    if (qTarget <= QUANTILES_103[0]) {
+      loIdx[k] = 0;
+      hiIdx[k] = 0;
+      weights[k] = 0;
+      qLo = 0;
+      continue;
+    }
+    if (qTarget >= QUANTILES_103[Q_COUNT - 1]) {
+      loIdx[k] = Q_COUNT - 1;
+      hiIdx[k] = Q_COUNT - 1;
+      weights[k] = 0;
+      qHi = Q_COUNT - 1;
+      continue;
+    }
+    let lo = 0;
+    let hi = Q_COUNT - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (QUANTILES_103[mid] <= qTarget) lo = mid;
+      else hi = mid;
+    }
+    const ql = QUANTILES_103[lo];
+    const qh = QUANTILES_103[hi];
+    if (qTarget === ql || ql === qh) {
+      loIdx[k] = lo;
+      hiIdx[k] = lo;
+      weights[k] = 0;
+      if (lo < qLo) qLo = lo;
+      if (lo > qHi) qHi = lo;
+    } else if (qTarget === qh) {
+      loIdx[k] = hi;
+      hiIdx[k] = hi;
+      weights[k] = 0;
+      if (hi < qLo) qLo = hi;
+      if (hi > qHi) qHi = hi;
+    } else {
+      loIdx[k] = lo;
+      hiIdx[k] = hi;
+      weights[k] = (qTarget - ql) / (qh - ql);
+      if (lo < qLo) qLo = lo;
+      if (hi > qHi) qHi = hi;
+    }
+  }
+  return {nReq, loIdx, hiIdx, weights, qLo, qHi};
+}
+
+function getQuantileBand(requested, isAccurate, hasAgg) {
+  if (hasAgg || requested === QUANTILES_103) return [0, Q_COUNT - 1];
+  let qLo, qHi;
+  if (requested === DEFAULT_QUANTILES) {
+    qLo = 11;
+    qHi = 91;
+  } else {
+    ({qLo, qHi} = compileQuantileBrackets(requested));
+  }
+  if (isAccurate) {
+    const sLo = Math.min(qLo, Q_COUNT - 1 - qHi, 51);
+    const sHi = Math.max(qHi, Q_COUNT - 1 - qLo, 51);
+    return [sLo, sHi];
+  }
+  return [qLo, qHi];
 }
 
 function extractRequestedQuantiles(raw103, nTargets, horizon, requested) {
-  const exactIdx = requested.map(q => QUANTILES_103.findIndex(v => Math.abs(v - q) < 1e-9));
-  const allExact = exactIdx.every(idx => idx >= 0);
-  const perTarget = [];
-  const tmp103 = allExact ? null : new Float64Array(Q_COUNT);
+  const perTarget = new Array(nTargets);
+  if (requested === DEFAULT_QUANTILES) {
+    const o0 = 11 * horizon;
+    const o1 = 21 * horizon;
+    const o2 = 31 * horizon;
+    const o3 = 41 * horizon;
+    const o4 = 51 * horizon;
+    const o5 = 61 * horizon;
+    const o6 = 71 * horizon;
+    const o7 = 81 * horizon;
+    const o8 = 91 * horizon;
+    for (let r = 0; r < nTargets; r++) {
+      const rBase = r * Q_COUNT * horizon;
+      const b0 = rBase + o0;
+      const b1 = rBase + o1;
+      const b2 = rBase + o2;
+      const b3 = rBase + o3;
+      const b4 = rBase + o4;
+      const b5 = rBase + o5;
+      const b6 = rBase + o6;
+      const b7 = rBase + o7;
+      const b8 = rBase + o8;
+      const rows = new Array(horizon);
+      for (let t = 0; t < horizon; t++) {
+        rows[t] = [
+          raw103[b0 + t],
+          raw103[b1 + t],
+          raw103[b2 + t],
+          raw103[b3 + t],
+          raw103[b4 + t],
+          raw103[b5 + t],
+          raw103[b6 + t],
+          raw103[b7 + t],
+          raw103[b8 + t],
+        ];
+      }
+      perTarget[r] = rows;
+    }
+    return perTarget;
+  }
+  if (requested === QUANTILES_103) {
+    for (let r = 0; r < nTargets; r++) {
+      const rBase = r * Q_COUNT * horizon;
+      const rows = new Array(horizon);
+      for (let t = 0; t < horizon; t++) {
+        const stepVals = new Array(Q_COUNT);
+        let off = rBase + t;
+        for (let q = 0; q < Q_COUNT; q++) {
+          stepVals[q] = raw103[off];
+          off += horizon;
+        }
+        rows[t] = stepVals;
+      }
+      perTarget[r] = rows;
+    }
+    return perTarget;
+  }
+
+  const {nReq, loIdx, hiIdx, weights} = compileQuantileBrackets(requested);
+  const loOff = new Int32Array(nReq);
+  const hiOff = new Int32Array(nReq);
+  for (let k = 0; k < nReq; k++) {
+    loOff[k] = loIdx[k] * horizon;
+    hiOff[k] = hiIdx[k] * horizon;
+  }
   for (let r = 0; r < nTargets; r++) {
     const rBase = r * Q_COUNT * horizon;
     const rows = new Array(horizon);
     for (let t = 0; t < horizon; t++) {
-      const stepVals = new Array(requested.length);
-      if (allExact) {
-        for (let k = 0; k < requested.length; k++) {
-          stepVals[k] = raw103[rBase + exactIdx[k] * horizon + t];
-        }
-      } else {
-        for (let q = 0; q < Q_COUNT; q++) tmp103[q] = raw103[rBase + q * horizon + t];
-        for (let k = 0; k < requested.length; k++) stepVals[k] = interpolateQuantile(tmp103, requested[k]);
+      const rtBase = rBase + t;
+      const stepVals = new Array(nReq);
+      for (let k = 0; k < nReq; k++) {
+        const vLo = raw103[rtBase + loOff[k]];
+        const w = weights[k];
+        stepVals[k] = w === 0 ? vLo : vLo + w * (raw103[rtBase + hiOff[k]] - vLo);
       }
       rows[t] = stepVals;
     }
-    perTarget.push(rows);
+    perTarget[r] = rows;
   }
   return perTarget;
 }
 
 function extractRequestedAgg(aggRaw, nTargets, requested) {
-  const exactIdx = requested.map(q => QUANTILES_103.findIndex(v => Math.abs(v - q) < 1e-9));
-  const allExact = exactIdx.every(idx => idx >= 0);
   const names = ['sum', 'max', 'min'];
-  const perTarget = [];
-  const tmp103 = allExact ? null : new Float64Array(Q_COUNT);
+  const perTarget = new Array(nTargets);
+  if (requested === DEFAULT_QUANTILES) {
+    for (let r = 0; r < nTargets; r++) {
+      const obj = {};
+      for (let a = 0; a < 3; a++) {
+        const base = (r * 3 + a) * Q_COUNT;
+        obj[names[a]] = [
+          aggRaw[base + 11],
+          aggRaw[base + 21],
+          aggRaw[base + 31],
+          aggRaw[base + 41],
+          aggRaw[base + 51],
+          aggRaw[base + 61],
+          aggRaw[base + 71],
+          aggRaw[base + 81],
+          aggRaw[base + 91],
+        ];
+      }
+      perTarget[r] = obj;
+    }
+    return perTarget;
+  }
+  if (requested === QUANTILES_103) {
+    for (let r = 0; r < nTargets; r++) {
+      const obj = {};
+      for (let a = 0; a < 3; a++) {
+        const base = (r * 3 + a) * Q_COUNT;
+        obj[names[a]] = Array.from(aggRaw.subarray(base, base + Q_COUNT));
+      }
+      perTarget[r] = obj;
+    }
+    return perTarget;
+  }
+
+  const {nReq, loIdx, hiIdx, weights} = compileQuantileBrackets(requested);
   for (let r = 0; r < nTargets; r++) {
     const obj = {};
     for (let a = 0; a < 3; a++) {
       const base = (r * 3 + a) * Q_COUNT;
-      const arr = new Array(requested.length);
-      if (allExact) {
-        for (let k = 0; k < requested.length; k++) arr[k] = aggRaw[base + exactIdx[k]];
-      } else {
-        for (let q = 0; q < Q_COUNT; q++) tmp103[q] = aggRaw[base + q];
-        for (let k = 0; k < requested.length; k++) arr[k] = interpolateQuantile(tmp103, requested[k]);
+      const arr = new Array(nReq);
+      for (let k = 0; k < nReq; k++) {
+        const vLo = aggRaw[base + loIdx[k]];
+        const w = weights[k];
+        arr[k] = w === 0 ? vLo : vLo + w * (aggRaw[base + hiIdx[k]] - vLo);
       }
       obj[names[a]] = arr;
     }
-    perTarget.push(obj);
+    perTarget[r] = obj;
   }
   return perTarget;
 }
 
-function applyPostProcessing(raw103, contextRows, nTargets, horizon, {floor, ceiling, clipNonnegative, snapIntegers}) {
+function applyPostProcessing(raw103, contextRows, nTargets, horizon, {floor, ceiling, clipNonnegative, snapIntegers, qLo = 0, qHi = Q_COUNT - 1}) {
+  if (!clipNonnegative && !snapIntegers && !floor && !ceiling) return;
   for (let r = 0; r < nTargets; r++) {
     const rBase = r * Q_COUNT * horizon;
-    const ctx = contextRows[r];
-    let allNonneg = true;
-    let allInt = true;
-    for (let i = 0; i < ctx.length; i++) {
-      const v = ctx[i];
-      if (!Number.isFinite(v)) continue;
-      if (v < 0) allNonneg = false;
-      if (v !== Math.round(v)) allInt = false;
+    let doClip = clipNonnegative;
+    let doSnap = snapIntegers;
+    if (doClip || doSnap) {
+      const ctx = contextRows[r];
+      for (let i = 0; i < ctx.length; i++) {
+        const v = ctx[i];
+        if (!Number.isFinite(v)) continue;
+        if (doClip && v < 0) doClip = false;
+        if (doSnap && v !== Math.round(v)) doSnap = false;
+        if (!doClip && !doSnap) break;
+      }
     }
-    const doClip = clipNonnegative && allNonneg;
-    const doSnap = snapIntegers && allInt;
     const fl = floor ? floor[r] : null;
     const ce = ceiling ? ceiling[r] : null;
     if (!doClip && !doSnap && !fl && !ce) continue;
@@ -808,13 +1045,13 @@ function applyPostProcessing(raw103, contextRows, nTargets, horizon, {floor, cei
       const lo = fl ? fl[t] : -Infinity;
       const hi = ce ? ce[t] : Infinity;
       let prev = -Infinity;
-      for (let q = 0; q < Q_COUNT; q++) {
+      for (let q = qLo; q <= qHi; q++) {
         let v = raw103[rBase + q * horizon + t];
         if (doClip && v < 0) v = 0;
         if (v < lo) v = lo;
         if (v > hi) v = hi;
         if (doSnap) v = Math.round(v);
-        if (q > 0 && v < prev) v = prev;
+        if (q > qLo && v < prev) v = prev;
         prev = v;
         raw103[rBase + q * horizon + t] = v;
       }
@@ -889,13 +1126,61 @@ async function loadModel(module, artifact, env) {
 
 function writeFrontInputs(engine, {contextRows, futureCov, ctxLen, horizon, hasText, textEmbeds, textCounts, rowTags, scaleHints, aggMask}) {
   const nRows = contextRows.length;
+  if (
+    !Number.isInteger(nRows) || nRows < 1 || nRows > MAX_ROWS ||
+    !Number.isInteger(ctxLen) || ctxLen < 1 || ctxLen > MAX_CONTEXT ||
+    !Number.isInteger(horizon) || horizon < 1 || horizon > MAX_HORIZON ||
+    nRows * ctxLen > MAX_ROWS * MAX_CONTEXT ||
+    nRows * horizon > MAX_ROWS * MAX_HORIZON ||
+    (futureCov !== null && futureCov.length !== nRows)
+  ) {
+    throw new InputError('WASM front input dimensions exceed buffer capacity');
+  }
+  for (let r = 0; r < nRows; r++) {
+    if (contextRows[r].length !== ctxLen || (futureCov !== null && futureCov[r] !== null && futureCov[r].length !== horizon)) {
+      throw new InputError('WASM front row length mismatch');
+    }
+  }
+  if (hasText) {
+    if (
+      !textCounts || textCounts.length !== nRows ||
+      !rowTags || rowTags.length !== nRows ||
+      !scaleHints || scaleHints.length !== nRows ||
+      !textEmbeds
+    ) {
+      throw new InputError('WASM text input buffer length mismatch');
+    }
+    let totalVecs = 0;
+    for (let r = 0; r < nRows; r++) {
+      const cnt = textCounts[r];
+      if (cnt > MAX_TEXT_SLOTS - 1) {
+        throw new InputError(`WASM text slot count ${cnt} exceeds ${MAX_TEXT_SLOTS - 1}`);
+      }
+      totalVecs += cnt;
+    }
+    if (totalVecs > MAX_TOTAL_TEXT_VECS || textEmbeds.length !== totalVecs * TEXT_EMBED_DIM) {
+      throw new InputError('WASM text embedding buffer exceeds capacity');
+    }
+  }
+  if (aggMask && aggMask.length !== horizon) {
+    throw new InputError('WASM aggregation mask length mismatch');
+  }
+
   const ctxDst = new Float32Array(engine.memory.buffer, engine.context_ptr(), nRows * ctxLen);
   for (let r = 0; r < nRows; r++) {
     ctxDst.set(contextRows[r], r * ctxLen);
   }
   const futDst = new Float32Array(engine.memory.buffer, engine.future_cov_ptr(), nRows * horizon);
-  for (let r = 0; r < nRows; r++) {
-    futDst.set(futureCov[r], r * horizon);
+  if (futureCov === null) {
+    futDst.fill(NaN);
+  } else {
+    for (let r = 0; r < nRows; r++) {
+      if (futureCov[r] === null) {
+        futDst.fill(NaN, r * horizon, (r + 1) * horizon);
+      } else {
+        futDst.set(futureCov[r], r * horizon);
+      }
+    }
   }
   if (hasText) {
     new Uint32Array(engine.memory.buffer, engine.text_counts_ptr(), nRows).set(textCounts);
@@ -931,6 +1216,13 @@ function canUpsample(contextRows, horizon, nTargets, hasText, hasAgg) {
   if (UPSAMPLING_FACTOR * horizon > MAX_HORIZON || nTargets * UPSAMPLING_FACTOR * horizon > MAX_TARGET_HORIZON) {
     return false;
   }
+  const keep = Math.min(UPSAMPLING_MAX_HISTORY, MAX_CONTEXT / UPSAMPLING_FACTOR);
+  const passCtxLen = Math.min(contextRows[0].length, keep) * UPSAMPLING_FACTOR;
+  const passHorizon = horizon * UPSAMPLING_FACTOR;
+  const totalTokens = 4 + Math.ceil(passCtxLen / PATCH) + Math.ceil(passHorizon / PATCH);
+  if (totalTokens > MAX_TOKENS || contextRows.length * totalTokens > MAX_ROW_TOKENS) {
+    return false;
+  }
   let maxLen = 0;
   for (const row of contextRows) {
     let firstObs = -1;
@@ -943,7 +1235,7 @@ function canUpsample(contextRows, horizon, nTargets, hasText, hasAgg) {
     const len = firstObs === -1 ? 0 : row.length - firstObs;
     if (len > maxLen) maxLen = len;
   }
-  return maxLen > 0 && maxLen <= Math.min(UPSAMPLING_MAX_HISTORY, MAX_CONTEXT / UPSAMPLING_FACTOR);
+  return maxLen > 0 && maxLen <= keep;
 }
 
 function buildRuntime({module, artifact, role}) {
@@ -968,18 +1260,21 @@ function buildRuntime({module, artifact, role}) {
     return engine;
   }
 
-  async function executeSinglePass(eng, passParams, env) {
+  async function executeSinglePass(eng, passParams, env, qLo = 0, qHi = Q_COUNT - 1) {
     const {contextRows, futureCov, nTargets, ctxLen, horizon, hasText, aggMask} = passParams;
     const nRows = contextRows.length;
     const hasAgg = aggMask !== null;
     writeFrontInputs(eng, passParams);
+    if (role === 'mini' && typeof eng.set_quantile_range === 'function') {
+      eng.set_quantile_range(qLo, qHi);
+    }
     if (!eng.run_forecast(nRows, nTargets, ctxLen, horizon, hasText ? 1 : 0, hasAgg ? 1 : 0)) {
       throw new Error('Chronos-3 front/inference execution failed');
     }
     if (role === 'mini') {
-      const raw103 = new Float32Array(eng.memory.buffer, eng.result_ptr(), nTargets * Q_COUNT * horizon).slice();
+      const raw103 = new Float32Array(eng.memory.buffer, eng.result_ptr(), nTargets * Q_COUNT * horizon);
       const aggRaw = hasAgg
-        ? new Float32Array(eng.memory.buffer, eng.agg_result_ptr(), nTargets * 3 * Q_COUNT).slice()
+        ? new Float32Array(eng.memory.buffer, eng.agg_result_ptr(), nTargets * 3 * Q_COUNT)
         : null;
       return {raw103, aggRaw, handoffBytes: 0, backLinearBytes: 0, backMs: 0};
     }
@@ -1030,8 +1325,23 @@ function buildRuntime({module, artifact, role}) {
       aggMask,
     };
 
+    const [qLo, qHi] = role === 'mini'
+      ? getQuantileBand(input.quantiles, mode === 'accurate' && !resolved.hasText && aggMask === null, aggMask !== null)
+      : [0, Q_COUNT - 1];
+
     if (mode !== 'accurate' || resolved.hasText || aggMask !== null) {
-      return executeSinglePass(eng, basePass, env);
+      const out = await executeSinglePass(eng, basePass, env, qLo, qHi);
+      return {...out, qLo, qHi};
+    }
+
+    if (role === 'mini' && typeof eng.run_forecast_accurate === 'function') {
+      writeFrontInputs(eng, basePass);
+      if (typeof eng.set_quantile_range === 'function') eng.set_quantile_range(qLo, qHi);
+      if (!eng.run_forecast_accurate(resolved.contextRows.length, nTargets, ctxLen, horizon)) {
+        throw new Error('Chronos-3 accurate inference failed');
+      }
+      const raw103 = new Float32Array(eng.memory.buffer, eng.result_ptr(), nTargets * Q_COUNT * horizon);
+      return {raw103, aggRaw: null, handoffBytes: 0, backLinearBytes: 0, backMs: 0, qLo, qHi};
     }
 
     // Accurate mode = Chronos-3 TTA (context_upsampling + symmetric_averaging)
@@ -1044,7 +1354,7 @@ function buildRuntime({module, artifact, role}) {
     if (doUpsample) {
       const keep = Math.min(UPSAMPLING_MAX_HISTORY, MAX_CONTEXT / UPSAMPLING_FACTOR);
       passCtx = resolved.contextRows.map(r => repeatInterleave(r.subarray(Math.max(0, r.length - keep)), UPSAMPLING_FACTOR));
-      passFut = resolved.futureCov.map(r => repeatInterleave(r, UPSAMPLING_FACTOR));
+      passFut = resolved.futureCov ? resolved.futureCov.map(r => (r ? repeatInterleave(r, UPSAMPLING_FACTOR) : null)) : null;
       passCtxLen = passCtx[0].length;
       passHorizon = horizon * UPSAMPLING_FACTOR;
     }
@@ -1075,7 +1385,7 @@ function buildRuntime({module, artifact, role}) {
       const negRes = await executeSinglePass(eng, {
         ...basePass,
         contextRows: passCtx.map(negateArray),
-        futureCov: passFut.map(negateArray),
+        futureCov: passFut ? passFut.map(r => (r ? negateArray(r) : null)) : null,
         ctxLen: passCtxLen,
         horizon: passHorizon,
       }, env);
@@ -1240,6 +1550,8 @@ function buildRuntime({module, artifact, role}) {
           ceiling: resolved.ceiling,
           clipNonnegative: input.clipNonnegative,
           snapIntegers: input.snapIntegers,
+          qLo: res.qLo ?? 0,
+          qHi: res.qHi ?? Q_COUNT - 1,
         });
 
         const perTarget = extractRequestedQuantiles(res.raw103, input.nTargets, input.horizon, input.quantiles);

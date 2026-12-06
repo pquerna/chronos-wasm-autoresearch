@@ -6,23 +6,24 @@ No GPUs. No containers. No external inference APIs. Zero 4-bit quantization. Zer
 
 Two complementary edge architectures share the same unified Rust/WASM codebase ([`engine/src/chronos3.rs`](engine/src/chronos3.rs)):
 
-1. **Architecture 1 — Single All-in-One Worker (`chronos-3-mini`, 46M):** Fits completely inside **one** 128 MiB Cloudflare Worker (`63.4 MB` peak WASM RAM — `70.8 MB` below the ceiling), runs **2.9× faster** than Chronos-2 on `512/64` (`31.7 ms` local `workerd` / `147 ms` live edge HTTPS p50), and cuts error by **-4.9% SQL / -10.7% MASE** over Chronos-2 (`-6.3%` SQL with `"mode": "accurate"` TTA).
-2. **Architecture 2 — Two-Worker Sharded Pipeline (`chronos-3-small`, 156M):** Splits the 12-layer 156M checkpoint cleanly across **two** 128 MiB Cloudflare Workers connected via a private **Service Binding** (`C3SHARD1` FP16 handoff, `29–875 KB`), keeping pure `FP16` I/O + `Q8_G64` encoder weights across all 12 layers (`94.4 MB` front / `95.1 MB` back peak RAM), cutting error by **-6.9% to -9.2% SQL / -16.7% MASE** vs Chronos-2 with **-0.02% to -0.05%** drift from upstream PyTorch FP32, and cutting live cloud failover MAE by **-83.2%** via Workers AI text steering.
+1. **Architecture 1 — Single All-in-One Worker (`chronos-3-mini`, 46M):** Fits completely inside **one** 128 MiB Cloudflare Worker (`79.36 MB` peak WASM RAM at `8,192/1,024+agg` — `< 96 MB` cap), runs **`4.0×` faster** than Chronos-2 on local `workerd` `512/64` (`23.0 ms` vs `93.2 ms`; **`394.4 ms`** at `8,192/1,024`), compacts weights to **`50.24 MB`** and `.wasm` to **`134 KiB`** (`50.8 KB` gzip), and cuts error by **-4.89% SQL / -10.66% MASE** over Chronos-2 (**-6.31% SQL** with `"mode": "accurate"` TTA).
+2. **Architecture 2 — Two-Worker Sharded Pipeline (`chronos-3-small`, 156M):** Splits the 12-layer 156M checkpoint cleanly across **two** 128 MiB Cloudflare Workers connected via a private **Service Binding** (`C3SHARD1` FP16 handoff, `29–875 KB`), keeping pure `FP16` I/O + `Q8_G64` encoder weights across all 12 layers (`94.63 MB` front / `94.18 MB` back peak RAM across `8,192/1,024+agg` and `MAX_ROW_TOKENS=768`), cutting error by **-6.9% to -9.2% SQL / -16.7% MASE** vs Chronos-2 with **-0.02% to -0.05%** drift from upstream PyTorch FP32, and cutting live cloud failover MAE by **-83.2%** via Workers AI text steering.
 
 *(The Chronos-2 `C2EDGE30` engine remains in [`engine/src/c2edge30.rs`](engine/src/c2edge30.rs) and `worker/c2-index.mjs` for side-by-side comparison.)*
 
 | | Chronos-2 Edge (`120M`, 1 Worker) | **Chronos-3 Mini (`46M`, 1 Worker)** | **Chronos-3 Small (`156M`, 2 Workers)** |
 |---|---:|---:|---:|
-| **Weight artifact(s)** | 88.7 MB | **55.8 MB** | **84.9 MB + 84.4 MB** |
-| **Peak WASM RAM (`8,192 / 1,024`)** | 95.9 MB | **63.4 MB** (`70.8 MB` free) | **94.4 MB / 95.1 MB** (`~39 MB` free ea.) |
-| **WASM binary (raw / gz)** | 119 KiB / 38 KiB | **178 KiB** / **63 KiB** | **126 + 133 KiB** / **52 + 53 KiB** |
-| **Local `workerd` (`512 / 64` p50)** | 93.2 ms | **31.7 ms** (**2.9× faster**) | **117.0 ms** (`60.3 KB` handoff) |
-| **Live Cloudflare Edge (`512 / 64` p50)** | 261 ms | **147 ms** (**1.8× faster**) | **329 ms** (`102 ms` back shard) |
-| **Live Cloudflare Edge (`8,192 / 1,024`)** | 4,813 ms | **1,895 ms** (**2.5× faster**) | **6,987 ms** (`874 KB` handoff) |
-| **43-task SQL / MASE vs Chronos-2 (`fast`)** | baseline | **-4.91% / -10.74%** | **-6.93% / -16.71%** |
-| **43-task SQL / MASE vs Chronos-2 (`accurate`)** | — | **-6.32% / -9.15%** | **-9.23% / -11.64%** |
-| **Drift vs upstream PyTorch FP32 (SQL)** | -0.11% | **-0.09% (`fast`) / +0.04% (`accurate`)** | **-0.05% (`fast`) / -0.02% (`accurate`)** |
-| **Live Workers AI failover steering** | Not supported | **-70.0% MAE** (`56.22 → 16.84`) | **-83.2% MAE** (`56.14 → 9.44`) |
+| **Weight artifact(s)** | 88.7 MB | **50.24 MB** (`50,243,656 B`) | **84.94 MB + 84.39 MB** |
+| **Peak WASM RAM (`8,192 / 1,024 + agg`)** | 95.9 MB | **79.36 MB** (`< 96 MB` cap) | **94.63 MB / 94.18 MB** (`< 96 MB` cap) |
+| **WASM binary (raw / gz)** | 119 KiB / 38 KiB | **134.2 KiB** (`137,462 B`) / **49.6 KiB** | **84.9 + 101.2 KiB** / **33.6 + 37.6 KiB** |
+| **Local `workerd` (`512 / 64` p50)** | 93.2 ms | **23.0 ms** (**4.0× faster**) | shared `chronos3.rs` / JS gains |
+| **Local `workerd` (`8,192 / 1,024` p50)** | 1,597.2 ms | **394.4 ms** (**4.0× faster**) | — |
+| **43-task runtime (`fast` / `accurate`)** | 21.8 s / — | **6.79 s / 32.04 s** | — |
+| **Live Cloudflare Edge (`512 / 64` p50, `2026-12-05` receipt)** | 261 ms | **147 ms** | **329 ms** (`102 ms` back shard) |
+| **43-task SQL / MASE vs Chronos-2 (`fast`)** | baseline | **-4.89% / -10.66%** | **-6.93% / -16.71%** |
+| **43-task SQL / MASE vs Chronos-2 (`accurate`)** | — | **-6.31% / -9.23%** | **-9.23% / -11.64%** |
+| **Drift vs upstream PyTorch FP32 (SQL)** | -0.11% | **-0.074% (`fast`) / +0.043% (`accurate`)** | **-0.05% (`fast`) / -0.02% (`accurate`)** |
+| **Live Workers AI failover steering (`2026-12-05`)** | Not supported | **-70.0% MAE** (`56.22 → 16.84`) | **-83.2% MAE** (`56.14 → 9.44`) |
 | **Capabilities** | Univariate, 9Q | **Univariate + Multivariate + Covariates + 103Q + AggHead + Text Steering** | **Univariate + Multivariate + Covariates + 103Q + AggHead + Text Steering** |
 
 ---
@@ -145,5 +146,6 @@ See [`docs/deployment.md`](docs/deployment.md) for complete setup instructions f
 
 - **Cloudflare Workers deployment:** [`docs/deployment.md`](docs/deployment.md)
 - **Packed artifact formats (`C3EDGE01` / `C3SHARD1`) & static layouts:** [`docs/model-artifact.md`](docs/model-artifact.md)
-- **Full qualification & live Cloudflare Edge receipt:** [`docs/results/2026-12-05-chronos-3-qualification.md`](docs/results/2026-12-05-chronos-3-qualification.md)
+- **WASM optimization & before/after benchmark report (2026-12-06):** [`docs/results/2026-12-06-chronos-3-optimization.md`](docs/results/2026-12-06-chronos-3-optimization.md)
+- **Baseline qualification & live Cloudflare Edge receipt (2026-12-05):** [`docs/results/2026-12-05-chronos-3-qualification.md`](docs/results/2026-12-05-chronos-3-qualification.md)
 - **Licenses:** Code in this repository is licensed under [Apache-2.0](LICENSE). Model weights are not redistributed here; `amazon/chronos-3-mini` and `amazon/chronos-3-small` are Apache-2.0 licensed by Amazon.
