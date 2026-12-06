@@ -431,6 +431,24 @@ fn silu_inplace(x: &mut [f32]) {
 }
 
 #[inline(always)]
+fn sinh_x4(x: v128) -> v128 {
+    let abs_x = f32x4_abs(x);
+    let sign_x = v128_and(x, i32x4_splat(i32::MIN));
+    let clamped = f32x4_min(abs_x, f32x4_splat(87.0));
+    let e_neg = fast_exp_neg_x4(f32x4_neg(clamped));
+    let exp_abs = f32x4_div(f32x4_splat(1.0), e_neg);
+    let large = f32x4_mul(f32x4_splat(0.5), f32x4_sub(exp_abs, e_neg));
+    let x2 = f32x4_mul(abs_x, abs_x);
+    let mut p = f32x4_splat(1.0 / 362_880.0);
+    p = f32x4_add(f32x4_mul(p, x2), f32x4_splat(1.0 / 5_040.0));
+    p = f32x4_add(f32x4_mul(p, x2), f32x4_splat(1.0 / 120.0));
+    p = f32x4_add(f32x4_mul(p, x2), f32x4_splat(1.0 / 6.0));
+    let small = f32x4_add(abs_x, f32x4_mul(f32x4_mul(abs_x, x2), p));
+    let mag = v128_bitselect(small, large, f32x4_lt(abs_x, f32x4_splat(0.5)));
+    v128_or(sign_x, mag)
+}
+
+#[inline(always)]
 fn softplus(x: f32) -> f32 {
     if x > 20.0 {
         x
@@ -2710,26 +2728,65 @@ fn run_back_stage(
         }
 
         // Inverse InstanceNorm + exact cummax along Q -> result_out[r, q, step]
+        let v_scale = f32x4_splat(scale);
+        let v_loc = f32x4_splat(loc);
+        let mut step = 0usize;
         if meta.has_agg && !skip {
-            for step in 0..horizon {
-                let mut prev = f32::NEG_INFINITY;
-                for q in 0..Q {
-                    let val = dst[q * horizon + step] * scale + loc;
-                    let mono = if q == 0 || val >= prev { val } else { prev };
-                    prev = mono;
-                    dst[q * horizon + step] = mono;
+            unsafe {
+                let dp = dst.as_mut_ptr();
+                while step + 4 <= horizon {
+                    let mut prev = f32x4_add(f32x4_mul(v128_load(dp.add(step).cast()), v_scale), v_loc);
+                    v128_store(dp.add(step).cast(), prev);
+                    for q in 1..Q {
+                        let p = dp.add(q * horizon + step);
+                        let val = f32x4_add(f32x4_mul(v128_load(p.cast()), v_scale), v_loc);
+                        prev = f32x4_max(prev, val);
+                        v128_store(p.cast(), prev);
+                    }
+                    step += 4;
+                }
+                while step < horizon {
+                    let mut prev = *dp.add(step) * scale + loc;
+                    *dp.add(step) = prev;
+                    for q in 1..Q {
+                        let p = dp.add(q * horizon + step);
+                        let val = *p * scale + loc;
+                        if val >= prev { prev = val; }
+                        *p = prev;
+                    }
+                    step += 1;
                 }
             }
         } else {
             let norm_q = &s.k[AGG_KV_CAP..AGG_KV_CAP + Q * h_full];
-            for step in 0..horizon {
-                let mut prev = f32::NEG_INFINITY;
-                for q in 0..Q {
-                    let z = norm_q[q * h_full + step];
-                    let val = (if skip { z } else { z.sinh() }) * scale + loc;
-                    let mono = if q == 0 || val >= prev { val } else { prev };
-                    prev = mono;
-                    dst[q * horizon + step] = mono;
+            unsafe {
+                let np = norm_q.as_ptr();
+                let dp = dst.as_mut_ptr();
+                while step + 4 <= horizon {
+                    let z0 = v128_load(np.add(step).cast());
+                    let u0 = if skip { z0 } else { sinh_x4(z0) };
+                    let mut prev = f32x4_add(f32x4_mul(u0, v_scale), v_loc);
+                    v128_store(dp.add(step).cast(), prev);
+                    for q in 1..Q {
+                        let z = v128_load(np.add(q * h_full + step).cast());
+                        let u = if skip { z } else { sinh_x4(z) };
+                        let val = f32x4_add(f32x4_mul(u, v_scale), v_loc);
+                        prev = f32x4_max(prev, val);
+                        v128_store(dp.add(q * horizon + step).cast(), prev);
+                    }
+                    step += 4;
+                }
+                while step < horizon {
+                    let z0 = *np.add(step);
+                    let mut prev = (if skip { z0 } else { z0.sinh() }) * scale + loc;
+                    *dp.add(step) = prev;
+                    for q in 1..Q {
+                        let z = *np.add(q * h_full + step);
+                        let val = (if skip { z } else { z.sinh() }) * scale + loc;
+                        if val >= prev { prev = val; }
+                        *dp.add(q * horizon + step) = prev;
+                    }
+                    step += 1;
                 }
             }
         }
@@ -2786,12 +2843,23 @@ fn run_aggregation_head(
                 let mut mn = f32::INFINITY;
                 if !skip {
                     let dst_row = &mut result_dst[q * horizon..(q + 1) * horizon];
+                    unsafe {
+                        let np = nq_row.as_ptr();
+                        let dp = dst_row.as_mut_ptr();
+                        let mut t = 0usize;
+                        while t + 4 <= horizon {
+                            v128_store(dp.add(t).cast(), sinh_x4(v128_load(np.add(t).cast())));
+                            t += 4;
+                        }
+                        while t < horizon {
+                            *dp.add(t) = (*np.add(t)).sinh();
+                            t += 1;
+                        }
+                    }
                     for t in 0..horizon {
-                        let x = nq_row[t];
-                        let sv = x.sinh();
-                        dst_row[t] = sv;
                         if eff_mask[t] != 0 {
-                            let v = if x.abs() <= 80.0 { sv } else { x.clamp(-80.0, 80.0).sinh() };
+                            let x = nq_row[t];
+                            let v = if x.abs() <= 80.0 { dst_row[t] } else { x.clamp(-80.0, 80.0).sinh() };
                             sum_val += v as f64;
                             if x > mx { mx = x; }
                             if x < mn { mn = x; }
