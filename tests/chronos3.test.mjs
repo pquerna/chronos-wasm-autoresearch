@@ -97,7 +97,7 @@ test('Chronos-3 back shard rejects invalid paths and malformed handoff payloads'
 
 test('All three Chronos-3 WASM binaries enforce expected weight sizes and ABI guards', async () => {
   const specs = [
-    ['engine-c3-mini.wasm', 1, 55_756_872],
+    ['engine-c3-mini.wasm', 1, 53_291_080],
     ['engine-c3-small-front.wasm', 2, 84_939_952],
     ['engine-c3-small-back.wasm', 3, 84_390_056],
   ];

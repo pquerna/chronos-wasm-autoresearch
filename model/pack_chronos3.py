@@ -223,7 +223,7 @@ def write_back(dst, t, d_model: int, agg_q6: bool):
 
 
 VARIANTS = {
-    'mini':        {'size': 'mini',  'id': 1, 'd_model': 512, 'layers': range(0, 6),  'front': True,  'back': True,  'agg_q6': False, 'meta_file': 'artifact-c3-mini.json'},
+    'mini':        {'size': 'mini',  'id': 1, 'd_model': 512, 'layers': range(0, 6),  'front': True,  'back': True,  'agg_q6': True,  'meta_file': 'artifact-c3-mini.json'},
     'small-front': {'size': 'small', 'id': 2, 'd_model': 768, 'layers': range(0, 7),  'front': True,  'back': False, 'agg_q6': False, 'meta_file': 'artifact-c3-small-front.json'},
     'small-back':  {'size': 'small', 'id': 3, 'd_model': 768, 'layers': range(7, 12), 'front': False, 'back': True,  'agg_q6': True,  'meta_file': 'artifact-c3-small-back.json'},
 }
