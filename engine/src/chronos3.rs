@@ -231,6 +231,21 @@ const _: () = assert!(TOTAL_BYTES == EXPECTED_BYTES);
 
 // --- Low-level IEEE-754 FP16 & SIMD helpers ---
 
+/// Fast predictable FP16 -> FP32 for finite non-NaN quantization group scales (inline, zero calls).
+#[inline(always)]
+fn f16_scale_to_f32(bits: u16) -> f32 {
+    if (bits & 0x7c00) != 0 {
+        let sign = (u32::from(bits) & 0x8000) << 16;
+        let body = (u32::from(bits & 0x7fff) << 13) + 0x3800_0000;
+        f32::from_bits(sign | body)
+    } else {
+        let sign = (u32::from(bits) & 0x8000) << 16;
+        let frac = u32::from(bits & 1023);
+        let val = (frac as f32) * (1.0 / 16_777_216.0);
+        if sign == 0 { val } else { -val }
+    }
+}
+
 #[inline(always)]
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits & 0x8000) as u32) << 16;
@@ -713,12 +728,6 @@ fn q8_tile_quads<const IN: usize, const OUT: usize, const QUADS: usize>(
     y: &mut [f32],
 ) {
     let ng = IN / 64;
-    let mut xs_vecs = [f32x4_splat(0.0); QUADS];
-    for qb in 0..QUADS {
-        unsafe {
-            xs_vecs[qb] = v128_load(x_scales.as_ptr().add(qb * 4).cast());
-        }
-    }
     for r in 0..OUT {
         let mut acc = [f32x4_splat(0.0); QUADS];
         unsafe {
@@ -726,7 +735,7 @@ fn q8_tile_quads<const IN: usize, const OUT: usize, const QUADS: usize>(
             let rq_ptr = q_base.add(r * IN);
             for g in 0..ng {
                 let sc_bits = u16::from_le_bytes(*(rs_ptr.add(g * 2) as *const [u8; 2]));
-                let w_scale_v = f32x4_splat(f16_to_f32(sc_bits));
+                let w_scale_v = f32x4_splat(f16_scale_to_f32(sc_bits));
                 let gp = rq_ptr.add(g * 64);
                 let q0 = v128_load(gp.cast());
                 let q1 = v128_load(gp.add(16).cast());
@@ -751,8 +760,9 @@ fn q8_tile_quads<const IN: usize, const OUT: usize, const QUADS: usize>(
                     acc[qb] = f32x4_add(acc[qb], f32x4_mul(f32x4_convert_i32x4(dots), w_scale_v));
                 }
             }
+            let xsp = x_scales.as_ptr();
             for qb in 0..QUADS {
-                let v = f32x4_mul(acc[qb], xs_vecs[qb]);
+                let v = f32x4_mul(acc[qb], v128_load(xsp.add(qb * 4).cast()));
                 let bt = qb * 4;
                 y[bt * OUT + r] = f32x4_extract_lane::<0>(v);
                 y[(bt + 1) * OUT + r] = f32x4_extract_lane::<1>(v);
@@ -779,7 +789,7 @@ fn q8_tile_tail<const IN: usize, const OUT: usize>(
             let rq_ptr = q_base.add(r * IN);
             for g in 0..ng {
                 let sc_bits = u16::from_le_bytes(*(rs_ptr.add(g * 2) as *const [u8; 2]));
-                let w_scale = f16_to_f32(sc_bits);
+                let w_scale = f16_scale_to_f32(sc_bits);
                 let gp = rq_ptr.add(g * 64);
                 let q0 = v128_load(gp.cast());
                 let q1 = v128_load(gp.add(16).cast());
@@ -844,7 +854,7 @@ fn q6_mat_prepared<const IN: usize, const OUT: usize>(
                     let rh_ptr = h_base.add(r * (IN / 4));
                     for g in 0..ng {
                         let sc_bits = u16::from_le_bytes(*(rs_ptr.add(g * 2) as *const [u8; 2]));
-                        let w_scale_v = f32x4_splat(f16_to_f32(sc_bits));
+                        let w_scale_v = f32x4_splat(f16_scale_to_f32(sc_bits));
                         let lp = rl_ptr.add(g * 32);
                         let lo01 = v128_load(lp.cast());
                         let lo23 = v128_load(lp.add(16).cast());
@@ -885,7 +895,7 @@ fn q6_mat_prepared<const IN: usize, const OUT: usize>(
                     let rh_ptr = h_base.add(r * (IN / 4));
                     for g in 0..ng {
                         let sc_bits = u16::from_le_bytes(*(rs_ptr.add(g * 2) as *const [u8; 2]));
-                        let w_scale = f16_to_f32(sc_bits);
+                        let w_scale = f16_scale_to_f32(sc_bits);
                         let lp = rl_ptr.add(g * 32);
                         let lo01 = v128_load(lp.cast());
                         let lo23 = v128_load(lp.add(16).cast());
