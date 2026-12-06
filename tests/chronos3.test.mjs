@@ -46,6 +46,31 @@ test('Chronos-3 worker validates paths, methods, and request payloads before loa
     {history: [1, 2], horizon: 4, mode: 'turbo'},
     {history: [1, 2], horizon: 4, steering: {statements: [{type: 'unknown', sentence: 'hi'}]}},
     {history: [1, 2], horizon: 4, unknown_field: true},
+    // Cap parity with engine/src/chronos3.rs (MAX_ROWS=8, MAX_TEXT_SLOTS=42, MAX_TOTAL_TEXT_VECS=96, MAX_ROW_TOKENS=768)
+    {series: Array.from({length: 9}, () => [1, 2, 3, 4]), horizon: 4},
+    {history: [1, 2, 3, 4], horizon: 4, steering: {embeds: [{slots: 42, f16_b64: Buffer.alloc(42 * 1024 * 2).toString('base64')}]}},
+    {
+      series: [[1, 2, 3, 4], [2, 3, 4, 5], [3, 4, 5, 6]],
+      horizon: 4,
+      steering: {
+        embeds: [
+          {slots: 33, f16_b64: Buffer.alloc(33 * 1024 * 2).toString('base64')},
+          {slots: 32, f16_b64: Buffer.alloc(32 * 1024 * 2).toString('base64')},
+          {slots: 32, f16_b64: Buffer.alloc(32 * 1024 * 2).toString('base64')},
+        ],
+      },
+    },
+    {
+      series: Array.from({length: 7}, () => [1, 2, 3, 4]),
+      horizon: 4,
+      steering: {
+        statements: [
+          {type: 'spike', sentence: 'First spike'},
+          {type: 'jump', sentence: 'Second jump'},
+        ],
+      },
+    },
+    {series: Array.from({length: 8}, () => Array.from({length: 2048}, (_, i) => i + 1)), horizon: 4},
   ]) {
     assert.equal((await post(JSON.stringify(bad))).status, 400, JSON.stringify(bad));
   }
@@ -179,6 +204,24 @@ test('Chronos-3 mini (1-Worker) and small (2-Worker Service Binding) run all mod
   assert.equal(jMiniMax.values.length, 1024);
   assert.equal(jMiniMax.aggregations.sum.length, 103);
   assert.ok(jMiniMax.aggregations.min[51] <= jMiniMax.aggregations.max[51]);
+
+  // Verify oversized steering/rows return 400 cleanly with zero isolate corruption
+  const probePayload = {history: [10, 11, 12, 13, 14, 15, 16, 17], horizon: 4};
+  const rProbeBefore = await (await post(miniWorker, miniEnv, probePayload)).json();
+  const rOver = await post(miniWorker, miniEnv, {
+    series: [[1, 2, 3, 4], [2, 3, 4, 5], [3, 4, 5, 6]],
+    horizon: 4,
+    steering: {
+      embeds: [
+        {slots: 33, f16_b64: Buffer.alloc(33 * 1024 * 2).toString('base64')},
+        {slots: 32, f16_b64: Buffer.alloc(32 * 1024 * 2).toString('base64')},
+        {slots: 32, f16_b64: Buffer.alloc(32 * 1024 * 2).toString('base64')},
+      ],
+    },
+  });
+  assert.equal(rOver.status, 400);
+  const rProbeAfter = await (await post(miniWorker, miniEnv, probePayload)).json();
+  assert.deepEqual(rProbeAfter.values, rProbeBefore.values);
 
   // 2. Multivariate + known-future covariates + accurate TTA mode on mini
   const s0 = Array.from({length: 96}, (_, i) => 50 + 10 * Math.sin((2 * Math.PI * i) / 24));

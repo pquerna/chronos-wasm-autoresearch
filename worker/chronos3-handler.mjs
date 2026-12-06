@@ -4,13 +4,16 @@ const MAX_ARTIFACT = 108 * 1024 * 1024;
 const ARTIFACT_CHUNK = 128 * 1024;
 const MAX_PENDING = 16;
 
-const MAX_ROWS = 16;
+const MAX_ROWS = 8;
 const MAX_TARGETS = 4;
 const MAX_CONTEXT = 8192;
 const MAX_HORIZON = 1024;
 const MAX_TARGET_HORIZON = 1024;
-const MAX_TEXT_SLOTS = 64;
-const MAX_TOTAL_TEXT_VECS = 256;
+const PATCH = 16;
+const MAX_TEXT_SLOTS = 42;
+const MAX_TOKENS = 621;
+const MAX_ROW_TOKENS = 768;
+const MAX_TOTAL_TEXT_VECS = 96;
 const TEXT_EMBED_DIM = 1024;
 const Q_COUNT = 103;
 const UPSAMPLING_FACTOR = 4;
@@ -376,6 +379,17 @@ function parseSteering(raw, baseRows, nTargets, horizon) {
   return {kind: 'ai_statements', statements, scale};
 }
 
+function assertTokenBudget(nRows, ctxLen, horizon, maxTextSlots = 1) {
+  const c = Math.ceil(ctxLen / PATCH);
+  const f = Math.ceil(horizon / PATCH);
+  const totalTokens = 3 + maxTextSlots + c + f;
+  if (totalTokens > MAX_TOKENS || nRows * totalTokens > MAX_ROW_TOKENS) {
+    throw new InputError(
+      `Token budget exceeded: rows=${nRows}, tokens_per_row=${totalTokens} (max ${MAX_TOKENS}, max total ${MAX_ROW_TOKENS})`,
+    );
+  }
+}
+
 const ALLOWED_KEYS = new Set([
   'history',
   'series',
@@ -507,6 +521,22 @@ async function readForecastInput(request) {
   const quantiles = parseQuantiles(data.quantiles);
   const aggMask = parseAggregation(data.aggregation, horizon);
   const steering = parseSteering(data.steering, seriesRows.length, nTargets, horizon);
+
+  let totalRows = seriesRows.length;
+  let maxTextSlots = 1;
+  if (steering) {
+    if (steering.kind === 'preembedded') {
+      const anyTags = steering.rowTags.some(tag => tag >= 0);
+      for (const embeds of steering.rowEmbeds) {
+        const cnt = embeds.length / TEXT_EMBED_DIM;
+        maxTextSlots = Math.max(maxTextSlots, cnt + (anyTags ? 1 : 0));
+      }
+    } else if (steering.kind === 'ai_statements') {
+      totalRows += steering.statements.length;
+      maxTextSlots = 2;
+    }
+  }
+  assertTokenBudget(totalRows, ctxLen, horizon, maxTextSlots);
 
   const clipNonnegative = data.clip_nonnegative ?? false;
   const snapIntegers = data.snap_integers ?? false;
@@ -889,6 +919,46 @@ async function loadModel(module, artifact, env) {
 
 function writeFrontInputs(engine, {contextRows, futureCov, ctxLen, horizon, hasText, textEmbeds, textCounts, rowTags, scaleHints, aggMask}) {
   const nRows = contextRows.length;
+  if (
+    !Number.isInteger(nRows) || nRows < 1 || nRows > MAX_ROWS ||
+    !Number.isInteger(ctxLen) || ctxLen < 1 || ctxLen > MAX_CONTEXT ||
+    !Number.isInteger(horizon) || horizon < 1 || horizon > MAX_HORIZON ||
+    nRows * ctxLen > MAX_ROWS * MAX_CONTEXT ||
+    nRows * horizon > MAX_ROWS * MAX_HORIZON ||
+    futureCov.length !== nRows
+  ) {
+    throw new InputError('WASM front input dimensions exceed buffer capacity');
+  }
+  for (let r = 0; r < nRows; r++) {
+    if (contextRows[r].length !== ctxLen || futureCov[r].length !== horizon) {
+      throw new InputError('WASM front row length mismatch');
+    }
+  }
+  if (hasText) {
+    if (
+      !textCounts || textCounts.length !== nRows ||
+      !rowTags || rowTags.length !== nRows ||
+      !scaleHints || scaleHints.length !== nRows ||
+      !textEmbeds
+    ) {
+      throw new InputError('WASM text input buffer length mismatch');
+    }
+    let totalVecs = 0;
+    for (let r = 0; r < nRows; r++) {
+      const cnt = textCounts[r];
+      if (cnt > MAX_TEXT_SLOTS - 1) {
+        throw new InputError(`WASM text slot count ${cnt} exceeds ${MAX_TEXT_SLOTS - 1}`);
+      }
+      totalVecs += cnt;
+    }
+    if (totalVecs > MAX_TOTAL_TEXT_VECS || textEmbeds.length !== totalVecs * TEXT_EMBED_DIM) {
+      throw new InputError('WASM text embedding buffer exceeds capacity');
+    }
+  }
+  if (aggMask && aggMask.length !== horizon) {
+    throw new InputError('WASM aggregation mask length mismatch');
+  }
+
   const ctxDst = new Float32Array(engine.memory.buffer, engine.context_ptr(), nRows * ctxLen);
   for (let r = 0; r < nRows; r++) {
     ctxDst.set(contextRows[r], r * ctxLen);
@@ -931,6 +1001,13 @@ function canUpsample(contextRows, horizon, nTargets, hasText, hasAgg) {
   if (UPSAMPLING_FACTOR * horizon > MAX_HORIZON || nTargets * UPSAMPLING_FACTOR * horizon > MAX_TARGET_HORIZON) {
     return false;
   }
+  const keep = Math.min(UPSAMPLING_MAX_HISTORY, MAX_CONTEXT / UPSAMPLING_FACTOR);
+  const passCtxLen = Math.min(contextRows[0].length, keep) * UPSAMPLING_FACTOR;
+  const passHorizon = horizon * UPSAMPLING_FACTOR;
+  const totalTokens = 4 + Math.ceil(passCtxLen / PATCH) + Math.ceil(passHorizon / PATCH);
+  if (totalTokens > MAX_TOKENS || contextRows.length * totalTokens > MAX_ROW_TOKENS) {
+    return false;
+  }
   let maxLen = 0;
   for (const row of contextRows) {
     let firstObs = -1;
@@ -943,7 +1020,7 @@ function canUpsample(contextRows, horizon, nTargets, hasText, hasAgg) {
     const len = firstObs === -1 ? 0 : row.length - firstObs;
     if (len > maxLen) maxLen = len;
   }
-  return maxLen > 0 && maxLen <= Math.min(UPSAMPLING_MAX_HISTORY, MAX_CONTEXT / UPSAMPLING_FACTOR);
+  return maxLen > 0 && maxLen <= keep;
 }
 
 function buildRuntime({module, artifact, role}) {
