@@ -292,23 +292,30 @@ unsafe fn f16x4_load_to_f32x4(p: *const u8) -> v128 {
     unsafe {
         let h = u32x4_extend_low_u16x8(v128_load64_zero(p.cast()));
         let sign = u32x4_shl(v128_and(h, u32x4_splat(0x8000)), 16);
-        let exp = u32x4_shr(v128_and(h, u32x4_splat(0x7c00)), 10);
-        let frac = v128_and(h, u32x4_splat(0x03ff));
-        let norm_bits = v128_or(
-            sign,
-            v128_or(
-                u32x4_shl(u32x4_add(exp, u32x4_splat(112)), 23),
-                u32x4_shl(frac, 13),
-            ),
-        );
-        let sub_mag = f32x4_mul(
-            f32x4_convert_u32x4(frac),
+        let abs_h = v128_and(h, u32x4_splat(0x7fff));
+        let norm = u32x4_add(u32x4_shl(abs_h, 13), u32x4_splat(0x3800_0000));
+        let sub = f32x4_mul(
+            f32x4_convert_u32x4(abs_h),
             f32x4_splat(1.0 / 16_777_216.0),
         );
-        let sub_bits = v128_or(sign, sub_mag);
-        let is_zero_exp = u32x4_eq(exp, u32x4_splat(0));
-        v128_bitselect(sub_bits, norm_bits, is_zero_exp)
+        v128_or(sign, v128_bitselect(sub, norm, u32x4_lt(abs_h, u32x4_splat(0x0400))))
     }
+}
+
+#[inline(always)]
+unsafe fn hsum4_f32x4(s0: v128, s1: v128, s2: v128, s3: v128) -> v128 {
+    let a01 = f32x4_add(
+        i32x4_shuffle::<0, 2, 4, 6>(s0, s1),
+        i32x4_shuffle::<1, 3, 5, 7>(s0, s1),
+    );
+    let a23 = f32x4_add(
+        i32x4_shuffle::<0, 2, 4, 6>(s2, s3),
+        i32x4_shuffle::<1, 3, 5, 7>(s2, s3),
+    );
+    f32x4_add(
+        i32x4_shuffle::<0, 2, 4, 6>(a01, a23),
+        i32x4_shuffle::<1, 3, 5, 7>(a01, a23),
+    )
 }
 
 #[inline(always)]
@@ -599,11 +606,14 @@ fn fp16_mat_bias<const IN: usize, const OUT: usize>(
             let rem = n - token;
             let xp = x[token * IN..].as_ptr();
             let yp = &mut y[token * OUT..];
-            if rem >= 8 {
-                fp16_tile_16::<IN, OUT, 8>(w_slice, b_slice, xp, yp, add);
+            if rem >= 16 {
+                fp16_tile_quads::<IN, OUT, 4>(w_slice, b_slice, xp, yp, add);
+                token += 16;
+            } else if rem >= 8 {
+                fp16_tile_quads::<IN, OUT, 2>(w_slice, b_slice, xp, yp, add);
                 token += 8;
             } else if rem >= 4 {
-                fp16_tile_16::<IN, OUT, 4>(w_slice, b_slice, xp, yp, add);
+                fp16_tile_quads::<IN, OUT, 1>(w_slice, b_slice, xp, yp, add);
                 token += 4;
             } else {
                 match rem {
@@ -636,6 +646,69 @@ fn fp16_mat_bias<const IN: usize, const OUT: usize>(
     }
 }
 
+#[inline(always)]
+unsafe fn dot16_fp16_f32(w0: v128, w1: v128, w2: v128, w3: v128, row: *const f32) -> v128 {
+    unsafe {
+        let p0 = f32x4_mul(w0, v128_load(row.cast()));
+        let p1 = f32x4_mul(w1, v128_load(row.add(4).cast()));
+        let p2 = f32x4_mul(w2, v128_load(row.add(8).cast()));
+        let p3 = f32x4_mul(w3, v128_load(row.add(12).cast()));
+        f32x4_add(f32x4_add(p0, p1), f32x4_add(p2, p3))
+    }
+}
+
+fn fp16_tile_quads<const IN: usize, const OUT: usize, const QUADS: usize>(
+    w_slice: &[u8],
+    b_slice: &[u8],
+    xp: *const f32,
+    y: &mut [f32],
+    add: bool,
+) {
+    let row_bytes = IN * 2;
+    let w_base = w_slice.as_ptr();
+    let b_base = b_slice.as_ptr();
+    for r in 0..OUT {
+        unsafe {
+            let wp = w_base.add(r * row_bytes);
+            let mut acc = [f32x4_splat(0.0); QUADS];
+            for j in (0..IN).step_by(16) {
+                let w0 = f16x4_load_to_f32x4(wp.add(j * 2));
+                let w1 = f16x4_load_to_f32x4(wp.add((j + 4) * 2));
+                let w2 = f16x4_load_to_f32x4(wp.add((j + 8) * 2));
+                let w3 = f16x4_load_to_f32x4(wp.add((j + 12) * 2));
+                for qb in 0..QUADS {
+                    let bt = qb * 4;
+                    let s0 = dot16_fp16_f32(w0, w1, w2, w3, xp.add(bt * IN + j));
+                    let s1 = dot16_fp16_f32(w0, w1, w2, w3, xp.add((bt + 1) * IN + j));
+                    let s2 = dot16_fp16_f32(w0, w1, w2, w3, xp.add((bt + 2) * IN + j));
+                    let s3 = dot16_fp16_f32(w0, w1, w2, w3, xp.add((bt + 3) * IN + j));
+                    acc[qb] = f32x4_add(acc[qb], hsum4_f32x4(s0, s1, s2, s3));
+                }
+            }
+            let bias = f32x4_splat(f32::from_le_bytes(*(b_base.add(r * 4) as *const [u8; 4])));
+            if add {
+                for qb in 0..QUADS {
+                    let v = f32x4_add(acc[qb], bias);
+                    let bt = qb * 4;
+                    y[bt * OUT + r] += f32x4_extract_lane::<0>(v);
+                    y[(bt + 1) * OUT + r] += f32x4_extract_lane::<1>(v);
+                    y[(bt + 2) * OUT + r] += f32x4_extract_lane::<2>(v);
+                    y[(bt + 3) * OUT + r] += f32x4_extract_lane::<3>(v);
+                }
+            } else {
+                for qb in 0..QUADS {
+                    let v = f32x4_add(acc[qb], bias);
+                    let bt = qb * 4;
+                    y[bt * OUT + r] = f32x4_extract_lane::<0>(v);
+                    y[(bt + 1) * OUT + r] = f32x4_extract_lane::<1>(v);
+                    y[(bt + 2) * OUT + r] = f32x4_extract_lane::<2>(v);
+                    y[(bt + 3) * OUT + r] = f32x4_extract_lane::<3>(v);
+                }
+            }
+        }
+    }
+}
+
 fn fp16_tile_16<const IN: usize, const OUT: usize, const TOKENS: usize>(
     w_slice: &[u8],
     b_slice: &[u8],
@@ -656,12 +729,7 @@ fn fp16_tile_16<const IN: usize, const OUT: usize, const TOKENS: usize>(
                 let w2 = f16x4_load_to_f32x4(wp.add((j + 8) * 2));
                 let w3 = f16x4_load_to_f32x4(wp.add((j + 12) * 2));
                 for k in 0..TOKENS {
-                    let row = xp.add(k * IN + j);
-                    let p0 = f32x4_mul(w0, v128_load(row.cast()));
-                    let p1 = f32x4_mul(w1, v128_load(row.add(4).cast()));
-                    let p2 = f32x4_mul(w2, v128_load(row.add(8).cast()));
-                    let p3 = f32x4_mul(w3, v128_load(row.add(12).cast()));
-                    acc[k] = f32x4_add(acc[k], f32x4_add(f32x4_add(p0, p1), f32x4_add(p2, p3)));
+                    acc[k] = f32x4_add(acc[k], dot16_fp16_f32(w0, w1, w2, w3, xp.add(k * IN + j)));
                 }
             }
             let bias = f32::from_le_bytes(*(b_base.add(r * 4) as *const [u8; 4]));
