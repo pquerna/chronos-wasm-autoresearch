@@ -3238,6 +3238,7 @@ fn run_aggregation_head(
     let (hidden, _) = v_rest.split_at_mut(AGG_KV_CAP);
     for pair in 0..2 {
         let aoff = OFF_AGG_LAYERS + pair * AGG_LAYER_STRIDE;
+        let n_q = if pair == 1 { 3 } else { seq_len };
         let mut active_idx = 0usize;
         let mut t = 0;
         while t < seq_len {
@@ -3276,33 +3277,59 @@ fn run_aggregation_head(
                 }
                 v_idx += 1;
             }
+            if SINGLE_PASS_QKV || pair == 1 {
+                if t < n_q {
+                    let q_ch = (n_q - t).min(ch);
+                    let q_dst = &mut s.q_buf[t * D..(t + q_ch) * D];
+                    agg_q_mat_prepared::<D>(w, aoff + A_ATTN_Q, D, &s.qt, q_ch, q_dst);
+                    for qi in 0..q_ch {
+                        let tok = &mut q_dst[qi * D..(qi + 1) * D];
+                        for h in 0..HEADS {
+                            rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
+                        }
+                        apply_time_rope_token(tok, pos_ids[t + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
+                    }
+                }
+            }
             active_idx = k_idx;
             t += ch;
         }
-        let mut qi_base = 0;
-        while qi_base < seq_len {
-            let ch = (seq_len - qi_base).min(TILE);
-            rms_norm_rows::<D>(w, aoff + A_ATTN_NORM, &hidden[qi_base * D..(qi_base + ch) * D], ch, &mut s.norm[..ch * D]);
-            s.qt.prepare(D, &s.norm[..ch * D], ch);
-            agg_q_mat_prepared::<D>(w, aoff + A_ATTN_Q, D, &s.qt, ch, &mut s.q_buf[..ch * D]);
-            for qi in 0..ch {
-                let tok = &mut s.q_buf[qi * D..(qi + 1) * D];
-                for h in 0..HEADS {
-                    rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
-                }
-                apply_time_rope_token(tok, pos_ids[qi_base + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
+        if SINGLE_PASS_QKV || pair == 1 {
+            sdpa_heads_hm_inplace(&mut s.q_buf[..n_q * D], k_heads, v_heads, n_q, n_active, &mut s.scores);
+            let mut qi_base = 0;
+            while qi_base < n_q {
+                let ch = (n_q - qi_base).min(TILE);
+                s.qt.prepare(D, &s.q_buf[qi_base * D..(qi_base + ch) * D], ch);
+                agg_q_mat_prepared::<D>(w, aoff + A_ATTN_O, D, &s.qt, ch, &mut s.tmp[..ch * D]);
+                add_slice(&mut hidden[qi_base * D..(qi_base + ch) * D], &s.tmp[..ch * D]);
+                qi_base += ch;
             }
-            sdpa_heads_hm_inplace(&mut s.q_buf[..ch * D], k_heads, v_heads, ch, n_active, &mut s.scores);
-            s.qt.prepare(D, &s.q_buf[..ch * D], ch);
-            agg_q_mat_prepared::<D>(w, aoff + A_ATTN_O, D, &s.qt, ch, &mut s.tmp[..ch * D]);
-            add_slice(&mut hidden[qi_base * D..(qi_base + ch) * D], &s.tmp[..ch * D]);
-            qi_base += ch;
+        } else {
+            let mut qi_base = 0;
+            while qi_base < n_q {
+                let ch = (n_q - qi_base).min(TILE);
+                rms_norm_rows::<D>(w, aoff + A_ATTN_NORM, &hidden[qi_base * D..(qi_base + ch) * D], ch, &mut s.norm[..ch * D]);
+                s.qt.prepare(D, &s.norm[..ch * D], ch);
+                agg_q_mat_prepared::<D>(w, aoff + A_ATTN_Q, D, &s.qt, ch, &mut s.q_buf[..ch * D]);
+                for qi in 0..ch {
+                    let tok = &mut s.q_buf[qi * D..(qi + 1) * D];
+                    for h in 0..HEADS {
+                        rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
+                    }
+                    apply_time_rope_token(tok, pos_ids[qi_base + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
+                }
+                sdpa_heads_hm_inplace(&mut s.q_buf[..ch * D], k_heads, v_heads, ch, n_active, &mut s.scores);
+                s.qt.prepare(D, &s.q_buf[..ch * D], ch);
+                agg_q_mat_prepared::<D>(w, aoff + A_ATTN_O, D, &s.qt, ch, &mut s.tmp[..ch * D]);
+                add_slice(&mut hidden[qi_base * D..(qi_base + ch) * D], &s.tmp[..ch * D]);
+                qi_base += ch;
+            }
         }
 
         // FeedForward
         let mut t = 0;
-        while t < seq_len {
-            let ch = (seq_len - t).min(TILE);
+        while t < n_q {
+            let ch = (n_q - t).min(TILE);
             rms_norm_rows::<D>(w, aoff + A_FF_NORM, &hidden[t * D..(t + ch) * D], ch, &mut s.norm[..ch * D]);
             s.qt.prepare(D, &s.norm[..ch * D], ch);
             agg_q_mat_prepared::<D>(w, aoff + A_FF_WI, FF, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
