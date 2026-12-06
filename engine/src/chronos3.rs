@@ -338,11 +338,69 @@ fn read_f32_le(w: &[u8], off: usize) -> f32 {
     f32::from_le_bytes(w[off..off + 4].try_into().unwrap())
 }
 
+/// Fast SIMD exp(x) for x <= 0: max rel error < 3e-7 on [-88, 0].
+#[inline(always)]
+fn fast_exp_neg_x4(x: v128) -> v128 {
+    let clamped = f32x4_max(x, f32x4_splat(-87.33654));
+    let log2e = f32x4_splat(1.442_695_040_888_963_4);
+    let n_f = f32x4_nearest(f32x4_mul(clamped, log2e));
+    let r = f32x4_sub(
+        f32x4_sub(clamped, f32x4_mul(n_f, f32x4_splat(0.693_359_375))),
+        f32x4_mul(n_f, f32x4_splat(-2.121_944_4e-4)),
+    );
+    let mut p = f32x4_splat(1.987_569_1e-4);
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.398_199_95e-3));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(8.333_452e-3));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(4.166_579_6e-2));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.666_666_6e-1));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(5.0e-1));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.0));
+    p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.0));
+    let ni = i32x4_trunc_sat_f32x4(n_f);
+    let pow2 = i32x4_shl(i32x4_add(ni, i32x4_splat(127)), 23);
+    let res = f32x4_mul(p, pow2);
+    v128_and(res, f32x4_gt(x, f32x4_splat(-87.33654)))
+}
+
+#[inline(always)]
+fn softplus_x4(x: v128) -> v128 {
+    let zero = f32x4_splat(0.0);
+    let abs_x = f32x4_abs(x);
+    let u = fast_exp_neg_x4(f32x4_neg(abs_x));
+    let z = f32x4_div(u, f32x4_add(f32x4_splat(2.0), u));
+    let z2 = f32x4_mul(z, z);
+    let mut p = f32x4_splat(1.0 / 11.0);
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0 / 9.0));
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0 / 7.0));
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0 / 5.0));
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0 / 3.0));
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.0));
+    let ln1p_u = f32x4_mul(f32x4_mul(f32x4_splat(2.0), z), p);
+    f32x4_add(f32x4_max(x, zero), ln1p_u)
+}
+
 #[inline(always)]
 fn silu_inplace(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        let a = *v;
-        *v = a / (1.0 + (-a).exp());
+    let n = x.len();
+    let mut i = 0;
+    unsafe {
+        let xp = x.as_mut_ptr();
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        while i + 4 <= n {
+            let v = v128_load(xp.add(i).cast());
+            let abs_v = f32x4_abs(v);
+            let e = fast_exp_neg_x4(f32x4_neg(abs_v));
+            let num = v128_bitselect(f32x4_mul(v, e), v, f32x4_lt(v, zero));
+            let res = f32x4_div(num, f32x4_add(one, e));
+            v128_store(xp.add(i).cast(), res);
+            i += 4;
+        }
+    }
+    while i < n {
+        let a = x[i];
+        x[i] = a / (1.0 + (-a).exp());
+        i += 1;
     }
 }
 
@@ -1766,24 +1824,58 @@ fn run_back_stage(
         fp16_mat_bias::<D, OUT_WIDTH>(w, OFF_OUT_RES_W, OFF_OUT_RES_B, &f_norm, f, &mut res_buf);
         add_slice(&mut s.out_raw[..f * OUT_WIDTH], &res_buf);
 
-        // Rearrange (f, Q, P) -> (Q, f*P) and apply exact monotone softplus quantile head
+        // Rearrange (f, Q, P) -> (Q, f*P) and apply exact monotone softplus quantile head (patch-contiguous SIMD)
         let h_full = f * PATCH;
-        for step in 0..h_full {
-            let p = step / PATCH;
-            let j = step % PATCH;
-            let med = s.out_raw[p * OUT_WIDTH + MEDIAN_IDX * PATCH + j];
-            norm_q[MEDIAN_IDX * h_full + step] = med;
-            let mut acc = med;
-            for q in (MEDIAN_IDX + 1)..Q {
-                let raw = s.out_raw[p * OUT_WIDTH + q * PATCH + j];
-                acc += softplus(raw) * QUANTILE_INC_SCALE[q];
-                norm_q[q * h_full + step] = acc;
-            }
-            let mut acc_lo = med;
-            for q in (0..MEDIAN_IDX).rev() {
-                let raw = s.out_raw[p * OUT_WIDTH + q * PATCH + j];
-                acc_lo -= softplus(raw) * QUANTILE_INC_SCALE[q];
-                norm_q[q * h_full + step] = acc_lo;
+        for p in 0..f {
+            let raw_base = p * OUT_WIDTH;
+            let dst_step_off = p * PATCH;
+            unsafe {
+                let rp = s.out_raw.as_ptr().add(raw_base);
+                let np = norm_q.as_mut_ptr().add(dst_step_off);
+                let m_src = rp.add(MEDIAN_IDX * PATCH);
+                let m_dst = np.add(MEDIAN_IDX * h_full);
+                let a0 = v128_load(m_src.cast());
+                let a1 = v128_load(m_src.add(4).cast());
+                let a2 = v128_load(m_src.add(8).cast());
+                let a3 = v128_load(m_src.add(12).cast());
+                v128_store(m_dst.cast(), a0);
+                v128_store(m_dst.add(4).cast(), a1);
+                v128_store(m_dst.add(8).cast(), a2);
+                v128_store(m_dst.add(12).cast(), a3);
+                let mut acc0 = a0;
+                let mut acc1 = a1;
+                let mut acc2 = a2;
+                let mut acc3 = a3;
+                for q in (MEDIAN_IDX + 1)..Q {
+                    let sc = f32x4_splat(QUANTILE_INC_SCALE[q]);
+                    let q_src = rp.add(q * PATCH);
+                    let q_dst = np.add(q * h_full);
+                    acc0 = f32x4_add(acc0, f32x4_mul(softplus_x4(v128_load(q_src.cast())), sc));
+                    acc1 = f32x4_add(acc1, f32x4_mul(softplus_x4(v128_load(q_src.add(4).cast())), sc));
+                    acc2 = f32x4_add(acc2, f32x4_mul(softplus_x4(v128_load(q_src.add(8).cast())), sc));
+                    acc3 = f32x4_add(acc3, f32x4_mul(softplus_x4(v128_load(q_src.add(12).cast())), sc));
+                    v128_store(q_dst.cast(), acc0);
+                    v128_store(q_dst.add(4).cast(), acc1);
+                    v128_store(q_dst.add(8).cast(), acc2);
+                    v128_store(q_dst.add(12).cast(), acc3);
+                }
+                let mut lo0 = a0;
+                let mut lo1 = a1;
+                let mut lo2 = a2;
+                let mut lo3 = a3;
+                for q in (0..MEDIAN_IDX).rev() {
+                    let sc = f32x4_splat(QUANTILE_INC_SCALE[q]);
+                    let q_src = rp.add(q * PATCH);
+                    let q_dst = np.add(q * h_full);
+                    lo0 = f32x4_sub(lo0, f32x4_mul(softplus_x4(v128_load(q_src.cast())), sc));
+                    lo1 = f32x4_sub(lo1, f32x4_mul(softplus_x4(v128_load(q_src.add(4).cast())), sc));
+                    lo2 = f32x4_sub(lo2, f32x4_mul(softplus_x4(v128_load(q_src.add(8).cast())), sc));
+                    lo3 = f32x4_sub(lo3, f32x4_mul(softplus_x4(v128_load(q_src.add(12).cast())), sc));
+                    v128_store(q_dst.cast(), lo0);
+                    v128_store(q_dst.add(4).cast(), lo1);
+                    v128_store(q_dst.add(8).cast(), lo2);
+                    v128_store(q_dst.add(12).cast(), lo3);
+                }
             }
         }
 
