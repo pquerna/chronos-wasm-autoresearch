@@ -795,24 +795,6 @@ async function resolveSteering(input, env) {
   };
 }
 
-function interpolateQuantile(q103, qTarget) {
-  if (qTarget <= QUANTILES_103[0]) return q103[0];
-  if (qTarget >= QUANTILES_103[Q_COUNT - 1]) return q103[Q_COUNT - 1];
-  let lo = 0;
-  let hi = Q_COUNT - 1;
-  while (lo + 1 < hi) {
-    const mid = (lo + hi) >> 1;
-    if (QUANTILES_103[mid] <= qTarget) lo = mid;
-    else hi = mid;
-  }
-  const ql = QUANTILES_103[lo];
-  const qh = QUANTILES_103[hi];
-  if (qTarget === ql || ql === qh) return q103[lo];
-  if (qTarget === qh) return q103[hi];
-  const w = (qTarget - ql) / (qh - ql);
-  return q103[lo] + w * (q103[hi] - q103[lo]);
-}
-
 function findExactQuantileIdx(q) {
   const hit = QUANTILE_INDEX_MAP.get(q);
   if (hit !== undefined) return hit;
@@ -826,6 +808,58 @@ function findExactQuantileIdx(q) {
     else hi = mid - 1;
   }
   return -1;
+}
+
+function compileQuantileBrackets(requested) {
+  const nReq = requested.length;
+  const loIdx = new Int32Array(nReq);
+  const hiIdx = new Int32Array(nReq);
+  const weights = new Float64Array(nReq);
+  for (let k = 0; k < nReq; k++) {
+    const qTarget = requested[k];
+    const exact = findExactQuantileIdx(qTarget);
+    if (exact >= 0) {
+      loIdx[k] = exact;
+      hiIdx[k] = exact;
+      weights[k] = 0;
+      continue;
+    }
+    if (qTarget <= QUANTILES_103[0]) {
+      loIdx[k] = 0;
+      hiIdx[k] = 0;
+      weights[k] = 0;
+      continue;
+    }
+    if (qTarget >= QUANTILES_103[Q_COUNT - 1]) {
+      loIdx[k] = Q_COUNT - 1;
+      hiIdx[k] = Q_COUNT - 1;
+      weights[k] = 0;
+      continue;
+    }
+    let lo = 0;
+    let hi = Q_COUNT - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (QUANTILES_103[mid] <= qTarget) lo = mid;
+      else hi = mid;
+    }
+    const ql = QUANTILES_103[lo];
+    const qh = QUANTILES_103[hi];
+    if (qTarget === ql || ql === qh) {
+      loIdx[k] = lo;
+      hiIdx[k] = lo;
+      weights[k] = 0;
+    } else if (qTarget === qh) {
+      loIdx[k] = hi;
+      hiIdx[k] = hi;
+      weights[k] = 0;
+    } else {
+      loIdx[k] = lo;
+      hiIdx[k] = hi;
+      weights[k] = (qTarget - ql) / (qh - ql);
+    }
+  }
+  return {nReq, loIdx, hiIdx, weights};
 }
 
 function extractRequestedQuantiles(raw103, nTargets, horizon, requested) {
@@ -887,35 +921,23 @@ function extractRequestedQuantiles(raw103, nTargets, horizon, requested) {
     return perTarget;
   }
 
-  const nReq = requested.length;
-  const exactOffsets = new Int32Array(nReq);
-  let allExact = true;
+  const {nReq, loIdx, hiIdx, weights} = compileQuantileBrackets(requested);
+  const loOff = new Int32Array(nReq);
+  const hiOff = new Int32Array(nReq);
   for (let k = 0; k < nReq; k++) {
-    const idx = findExactQuantileIdx(requested[k]);
-    if (idx < 0) {
-      allExact = false;
-      break;
-    }
-    exactOffsets[k] = idx * horizon;
+    loOff[k] = loIdx[k] * horizon;
+    hiOff[k] = hiIdx[k] * horizon;
   }
-  const tmp103 = allExact ? null : new Float64Array(Q_COUNT);
   for (let r = 0; r < nTargets; r++) {
     const rBase = r * Q_COUNT * horizon;
     const rows = new Array(horizon);
     for (let t = 0; t < horizon; t++) {
+      const rtBase = rBase + t;
       const stepVals = new Array(nReq);
-      if (allExact) {
-        const rtBase = rBase + t;
-        for (let k = 0; k < nReq; k++) {
-          stepVals[k] = raw103[rtBase + exactOffsets[k]];
-        }
-      } else {
-        let off = rBase + t;
-        for (let q = 0; q < Q_COUNT; q++) {
-          tmp103[q] = raw103[off];
-          off += horizon;
-        }
-        for (let k = 0; k < nReq; k++) stepVals[k] = interpolateQuantile(tmp103, requested[k]);
+      for (let k = 0; k < nReq; k++) {
+        const vLo = raw103[rtBase + loOff[k]];
+        const w = weights[k];
+        stepVals[k] = w === 0 ? vLo : vLo + w * (raw103[rtBase + hiOff[k]] - vLo);
       }
       rows[t] = stepVals;
     }
@@ -960,28 +982,16 @@ function extractRequestedAgg(aggRaw, nTargets, requested) {
     return perTarget;
   }
 
-  const nReq = requested.length;
-  const exactIdx = new Int32Array(nReq);
-  let allExact = true;
-  for (let k = 0; k < nReq; k++) {
-    const idx = findExactQuantileIdx(requested[k]);
-    if (idx < 0) {
-      allExact = false;
-      break;
-    }
-    exactIdx[k] = idx;
-  }
-  const tmp103 = allExact ? null : new Float64Array(Q_COUNT);
+  const {nReq, loIdx, hiIdx, weights} = compileQuantileBrackets(requested);
   for (let r = 0; r < nTargets; r++) {
     const obj = {};
     for (let a = 0; a < 3; a++) {
       const base = (r * 3 + a) * Q_COUNT;
       const arr = new Array(nReq);
-      if (allExact) {
-        for (let k = 0; k < nReq; k++) arr[k] = aggRaw[base + exactIdx[k]];
-      } else {
-        for (let q = 0; q < Q_COUNT; q++) tmp103[q] = aggRaw[base + q];
-        for (let k = 0; k < nReq; k++) arr[k] = interpolateQuantile(tmp103, requested[k]);
+      for (let k = 0; k < nReq; k++) {
+        const vLo = aggRaw[base + loIdx[k]];
+        const w = weights[k];
+        arr[k] = w === 0 ? vLo : vLo + w * (aggRaw[base + hiIdx[k]] - vLo);
       }
       obj[names[a]] = arr;
     }
@@ -1229,9 +1239,9 @@ function buildRuntime({module, artifact, role}) {
       throw new Error('Chronos-3 front/inference execution failed');
     }
     if (role === 'mini') {
-      const raw103 = new Float32Array(eng.memory.buffer, eng.result_ptr(), nTargets * Q_COUNT * horizon).slice();
+      const raw103 = new Float32Array(eng.memory.buffer, eng.result_ptr(), nTargets * Q_COUNT * horizon);
       const aggRaw = hasAgg
-        ? new Float32Array(eng.memory.buffer, eng.agg_result_ptr(), nTargets * 3 * Q_COUNT).slice()
+        ? new Float32Array(eng.memory.buffer, eng.agg_result_ptr(), nTargets * 3 * Q_COUNT)
         : null;
       return {raw103, aggRaw, handoffBytes: 0, backLinearBytes: 0, backMs: 0};
     }
@@ -1291,7 +1301,7 @@ function buildRuntime({module, artifact, role}) {
       if (!eng.run_forecast_accurate(resolved.contextRows.length, nTargets, ctxLen, horizon)) {
         throw new Error('Chronos-3 accurate inference failed');
       }
-      const raw103 = new Float32Array(eng.memory.buffer, eng.result_ptr(), nTargets * Q_COUNT * horizon).slice();
+      const raw103 = new Float32Array(eng.memory.buffer, eng.result_ptr(), nTargets * Q_COUNT * horizon);
       return {raw103, aggRaw: null, handoffBytes: 0, backLinearBytes: 0, backMs: 0};
     }
 
