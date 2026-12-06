@@ -2052,91 +2052,128 @@ fn run_encoder_layers(
             let mask_offset = if is_very_last { total_tokens - f } else { 0 };
             let half = HEAD_DIM / 2;
 
-            // Process each time position t across the n_rows rows (n_rows <= 8, fits in 1 tile!)
-            let mut g_in = [0.0f32; MAX_ROWS * D];
-            let mut g_mask = [0u8; MAX_ROWS];
-            for t in 0..cur_tokens {
-                let mut n_kept = 0usize;
-                for r in 0..n_rows {
-                    g_in[r * D..(r + 1) * D].copy_from_slice(&s.state[(r * cur_tokens + t) * D..(r * cur_tokens + t + 1) * D]);
-                    let m = meta.attn_mask[r * total_tokens + mask_offset + t];
-                    g_mask[r] = m;
-                    if m != 0 {
-                        n_kept += 1;
-                    }
-                }
-                if n_kept == 0 {
-                    continue;
-                }
-                let n_active = n_kept;
-                let head_stride = n_active * HEAD_DIM;
-                let g_logn = 1.0 + ((n_active as f32) / LOGN_REF_GROUP).ln() / LOGN_REF_GROUP.ln();
-                rms_norm_rows::<D>(w, loff + L_GRP_NORM, &g_in[..n_rows * D], n_rows, &mut s.norm[..n_rows * D]);
-                s.qt.prepare(D, &s.norm[..n_rows * D], n_rows);
-                q8_mat_prepared::<D>(w, loff + L_GRP_Q, D, &s.qt, n_rows, &mut s.q_buf[..n_rows * D]);
-
-                let turn_now = t >= unturned;
-                for r in 0..n_rows {
-                    for h in 0..HEADS {
-                        let gain = read_f32_le(w, loff + L_GRP_LOGN + h * 4);
-                        let qh = &mut s.q_buf[r * D + h * HEAD_DIM..r * D + (h + 1) * HEAD_DIM];
-                        rms_norm_inplace_head(w, loff + L_GRP_QNORM, qh, g_logn * gain);
-                        if turn_now {
-                            let pb = (r * HEADS + h) * half;
-                            apply_series_phase_head(qh, &s.phase_cos[pb..pb + half], &s.phase_sin[pb..pb + half]);
+            // Batch up to TILE / n_rows active time positions into a single Q/K/V/O tile (0 extra RAM)
+            let b_pos_max = TILE / n_rows;
+            let k_hm_off = TILE * D;
+            let v_hm_off = TILE * D;
+            let mut pos_idx = [0usize; TILE];
+            let mut pos_kept = [0usize; TILE];
+            let mut g_mask = [0u8; TILE * MAX_ROWS];
+            let mut t = 0;
+            while t < cur_tokens {
+                let mut b_pos = 0usize;
+                while t < cur_tokens && b_pos < b_pos_max {
+                    let mut n_kept = 0usize;
+                    for r in 0..n_rows {
+                        let m = meta.attn_mask[r * total_tokens + mask_offset + t];
+                        g_mask[b_pos * n_rows + r] = m;
+                        if m != 0 {
+                            n_kept += 1;
                         }
                     }
-                }
-
-                q8_mat_prepared::<D>(w, loff + L_GRP_K, D, &s.qt, n_rows, &mut s.tmp[..n_rows * D]);
-                let mut k_idx = 0usize;
-                for r in 0..n_rows {
-                    if g_mask[r] == 0 {
-                        continue;
+                    if n_kept > 0 {
+                        pos_idx[b_pos] = t;
+                        pos_kept[b_pos] = n_kept;
+                        b_pos += 1;
                     }
-                    let tok = &mut s.tmp[r * D..(r + 1) * D];
-                    for h in 0..HEADS {
-                        let kh = &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM];
-                        rms_norm_inplace_head(w, loff + L_GRP_KNORM, kh, 1.0);
-                        if turn_now {
-                            let pb = (r * HEADS + h) * half;
-                            apply_series_phase_head(kh, &s.phase_cos[pb..pb + half], &s.phase_sin[pb..pb + half]);
+                    t += 1;
+                }
+                if b_pos == 0 {
+                    break;
+                }
+                let ntok = b_pos * n_rows;
+                for p in 0..b_pos {
+                    let pt = pos_idx[p];
+                    for r in 0..n_rows {
+                        let dst = (p * n_rows + r) * D;
+                        let src = (r * cur_tokens + pt) * D;
+                        s.tmp[dst..dst + D].copy_from_slice(&s.state[src..src + D]);
+                    }
+                }
+                rms_norm_rows::<D>(w, loff + L_GRP_NORM, &s.tmp[..ntok * D], ntok, &mut s.norm[..ntok * D]);
+                s.qt.prepare(D, &s.norm[..ntok * D], ntok);
+                q8_mat_prepared::<D>(w, loff + L_GRP_Q, D, &s.qt, ntok, &mut s.q_buf[..ntok * D]);
+                q8_mat_prepared::<D>(w, loff + L_GRP_K, D, &s.qt, ntok, &mut s.k[..ntok * D]);
+                q8_mat_prepared::<D>(w, loff + L_GRP_V, D, &s.qt, ntok, &mut s.v[..ntok * D]);
+
+                for p in 0..b_pos {
+                    let n_active = pos_kept[p];
+                    let base_tok = p * n_rows;
+                    if n_active == 1 {
+                        let mut active_r = 0usize;
+                        for r in 0..n_rows {
+                            if g_mask[base_tok + r] != 0 {
+                                active_r = r;
+                                break;
+                            }
                         }
-                        let dst_off = h * head_stride + k_idx * HEAD_DIM;
-                        s.k[dst_off..dst_off + HEAD_DIM].copy_from_slice(kh);
-                    }
-                    k_idx += 1;
-                }
-
-                q8_mat_prepared::<D>(w, loff + L_GRP_V, D, &s.qt, n_rows, &mut s.tmp[..n_rows * D]);
-                let mut v_idx = 0usize;
-                for r in 0..n_rows {
-                    if g_mask[r] == 0 {
+                        let v_src = (base_tok + active_r) * D;
+                        for r in 0..n_rows {
+                            let q_dst = (base_tok + r) * D;
+                            s.q_buf[q_dst..q_dst + D].copy_from_slice(&s.v[v_src..v_src + D]);
+                        }
                         continue;
                     }
-                    let tok = &s.tmp[r * D..(r + 1) * D];
-                    for h in 0..HEADS {
-                        let dst_off = h * head_stride + v_idx * HEAD_DIM;
-                        s.v[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
-                    }
-                    v_idx += 1;
-                }
+                    let head_stride = n_active * HEAD_DIM;
+                    let g_logn = 1.0 + ((n_active as f32) / LOGN_REF_GROUP).ln() / LOGN_REF_GROUP.ln();
+                    let turn_now = pos_idx[p] >= unturned;
 
-                sdpa_heads_hm_inplace(
-                    &mut s.q_buf[..n_rows * D],
-                    &s.k,
-                    &s.v,
-                    n_rows,
-                    n_active,
-                    &mut s.scores,
-                );
-                s.qt.prepare(D, &s.q_buf[..n_rows * D], n_rows);
-                q8_mat_prepared::<D>(w, loff + L_GRP_O, D, &s.qt, n_rows, &mut s.tmp[..n_rows * D]);
-                for r in 0..n_rows {
-                    add_slice(
-                        &mut s.state[(r * cur_tokens + t) * D..(r * cur_tokens + t + 1) * D],
-                        &s.tmp[r * D..(r + 1) * D],
+                    for r in 0..n_rows {
+                        for h in 0..HEADS {
+                            let gain = read_f32_le(w, loff + L_GRP_LOGN + h * 4);
+                            let qh = &mut s.q_buf[(base_tok + r) * D + h * HEAD_DIM..(base_tok + r) * D + (h + 1) * HEAD_DIM];
+                            rms_norm_inplace_head(w, loff + L_GRP_QNORM, qh, g_logn * gain);
+                            if turn_now {
+                                let pb = (r * HEADS + h) * half;
+                                apply_series_phase_head(qh, &s.phase_cos[pb..pb + half], &s.phase_sin[pb..pb + half]);
+                            }
+                        }
+                    }
+
+                    let (k_batch, k_hm) = s.k.split_at_mut(k_hm_off);
+                    let (v_batch, v_hm) = s.v.split_at_mut(v_hm_off);
+                    let mut k_idx = 0usize;
+                    for r in 0..n_rows {
+                        if g_mask[base_tok + r] == 0 {
+                            continue;
+                        }
+                        let k_tok = &mut k_batch[(base_tok + r) * D..(base_tok + r + 1) * D];
+                        let v_tok = &v_batch[(base_tok + r) * D..(base_tok + r + 1) * D];
+                        for h in 0..HEADS {
+                            let kh = &mut k_tok[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+                            rms_norm_inplace_head(w, loff + L_GRP_KNORM, kh, 1.0);
+                            if turn_now {
+                                let pb = (r * HEADS + h) * half;
+                                apply_series_phase_head(kh, &s.phase_cos[pb..pb + half], &s.phase_sin[pb..pb + half]);
+                            }
+                            let dst_off = h * head_stride + k_idx * HEAD_DIM;
+                            k_hm[dst_off..dst_off + HEAD_DIM].copy_from_slice(kh);
+                            v_hm[dst_off..dst_off + HEAD_DIM].copy_from_slice(&v_tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                        }
+                        k_idx += 1;
+                    }
+
+                    sdpa_heads_hm_inplace(
+                        &mut s.q_buf[base_tok * D..(base_tok + n_rows) * D],
+                        k_hm,
+                        v_hm,
+                        n_rows,
+                        n_active,
+                        &mut s.scores,
                     );
+                }
+
+                s.qt.prepare(D, &s.q_buf[..ntok * D], ntok);
+                q8_mat_prepared::<D>(w, loff + L_GRP_O, D, &s.qt, ntok, &mut s.tmp[..ntok * D]);
+                for p in 0..b_pos {
+                    let pt = pos_idx[p];
+                    for r in 0..n_rows {
+                        let src = (p * n_rows + r) * D;
+                        add_slice(
+                            &mut s.state[(r * cur_tokens + pt) * D..(r * cur_tokens + pt + 1) * D],
+                            &s.tmp[src..src + D],
+                        );
+                    }
                 }
             }
         }
