@@ -82,6 +82,7 @@ const MAX_TARGET_HORIZON: usize = 1024; // n_targets * horizon <= 1024 (e.g. 1x1
 const MAX_ROW_TOKENS: usize = 768;
 const MAX_TOTAL_TEXT_VECS: usize = 96;
 const TILE: usize = 32;
+const SINGLE_PASS_QKV: bool = VARIANT_ID == 1;
 
 const LOGN_REF_TIME: f32 = 129.0;
 const LOGN_REF_GROUP: f32 = 16.0;
@@ -1258,19 +1259,18 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
     }
 }
 
-/// Multi-head SDPA over `nq` token-major queries (`q` [nq, D]) attending to `n_active` compacted
-/// head-major keys/values (`k_heads, v_heads` [HEADS, n_active, HEAD_DIM]), scale = 1.0.
-fn sdpa_heads_hm(
-    q: &[f32],
+/// Multi-head in-place SDPA over `nq` token-major queries (`q_inout` [nq, D]) attending to `n_active`
+/// compacted head-major keys/values (`k_heads, v_heads` [HEADS, n_active, HEAD_DIM]), scale = 1.0.
+fn sdpa_heads_hm_inplace(
+    q_inout: &mut [f32],
     k_heads: &[f32],
     v_heads: &[f32],
     nq: usize,
     n_active: usize,
-    out: &mut [f32],
     scores: &mut [[f32; MAX_TOKENS]; 4],
 ) {
     if n_active == 0 {
-        out[..nq * D].fill(0.0);
+        q_inout[..nq * D].fill(0.0);
         return;
     }
     let head_stride = n_active * HEAD_DIM;
@@ -1280,10 +1280,10 @@ fn sdpa_heads_hm(
         let h_off = h * HEAD_DIM;
         let mut qi = 0;
         while qi + 4 <= nq {
-            let q0 = q[qi * D + h_off..].as_ptr();
-            let q1 = q[(qi + 1) * D + h_off..].as_ptr();
-            let q2 = q[(qi + 2) * D + h_off..].as_ptr();
-            let q3 = q[(qi + 3) * D + h_off..].as_ptr();
+            let q0 = q_inout[qi * D + h_off..].as_ptr();
+            let q1 = q_inout[(qi + 1) * D + h_off..].as_ptr();
+            let q2 = q_inout[(qi + 2) * D + h_off..].as_ptr();
+            let q3 = q_inout[(qi + 3) * D + h_off..].as_ptr();
             let mut m0 = f32::NEG_INFINITY;
             let mut m1 = f32::NEG_INFINITY;
             let mut m2 = f32::NEG_INFINITY;
@@ -1299,21 +1299,21 @@ fn sdpa_heads_hm(
                 if s2 > m2 { m2 = s2; }
                 if s3 > m3 { m3 = s3; }
             }
-            softmax_and_accum_v(&mut scores[0], m0, n_active, v_base, out[qi * D + h_off..].as_mut_ptr());
-            softmax_and_accum_v(&mut scores[1], m1, n_active, v_base, out[(qi + 1) * D + h_off..].as_mut_ptr());
-            softmax_and_accum_v(&mut scores[2], m2, n_active, v_base, out[(qi + 2) * D + h_off..].as_mut_ptr());
-            softmax_and_accum_v(&mut scores[3], m3, n_active, v_base, out[(qi + 3) * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[0], m0, n_active, v_base, q_inout[qi * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[1], m1, n_active, v_base, q_inout[(qi + 1) * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[2], m2, n_active, v_base, q_inout[(qi + 2) * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[3], m3, n_active, v_base, q_inout[(qi + 3) * D + h_off..].as_mut_ptr());
             qi += 4;
         }
         while qi < nq {
-            let qp = q[qi * D + h_off..].as_ptr();
+            let qp = q_inout[qi * D + h_off..].as_ptr();
             let mut max_s = f32::NEG_INFINITY;
             for k in 0..n_active {
                 let sc = dot_simd::<HEAD_DIM>(qp, unsafe { k_base.add(k * HEAD_DIM) });
                 scores[0][k] = sc;
                 if sc > max_s { max_s = sc; }
             }
-            softmax_and_accum_v(&mut scores[0], max_s, n_active, v_base, out[qi * D + h_off..].as_mut_ptr());
+            softmax_and_accum_v(&mut scores[0], max_s, n_active, v_base, q_inout[qi * D + h_off..].as_mut_ptr());
             qi += 1;
         }
     }
@@ -1453,6 +1453,7 @@ struct Scratch {
     k: Vec<f32>,          // [MAX_TOKENS * D]
     v: Vec<f32>,          // [MAX_TOKENS * D]
     q: Vec<f32>,          // [TILE * D]
+    q_buf: Vec<f32>,      // [MAX_TOKENS * D] when SINGLE_PASS_QKV (VARIANT_ID == 1 only)
     norm: Vec<f32>,       // [TILE * D]
     tmp: Vec<f32>,        // [TILE * D]
     ff_hid: Vec<f32>,     // [TILE * FF]
@@ -1490,6 +1491,7 @@ impl Scratch {
             k: vec![0.0; MAX_TOKENS * D],
             v: vec![0.0; MAX_TOKENS * D],
             q: vec![0.0; TILE * D],
+            q_buf: if SINGLE_PASS_QKV { vec![0.0; MAX_TOKENS * D] } else { Vec::new() },
             norm: vec![0.0; TILE * D],
             tmp: vec![0.0; TILE * D],
             ff_hid: vec![0.0; TILE * FF],
@@ -1585,101 +1587,179 @@ fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
             let n_active = row_mask[..cur_tokens].iter().filter(|&&m| m != 0).count();
             let head_stride = n_active * HEAD_DIM;
 
-            // Pass 1: Project & rotate K, V into compacted head-major s.k / s.v over cur_tokens in TILE chunks
-            let mut active_idx = 0usize;
-            let mut t = 0;
-            while t < cur_tokens {
-                let chunk = (cur_tokens - t).min(TILE);
-                rms_norm_rows::<D>(
-                    w,
-                    loff + L_TIME_NORM,
-                    &s.state[row_off + t * D..row_off + (t + chunk) * D],
-                    chunk,
-                    &mut s.norm[..chunk * D],
-                );
-                s.qt.prepare::<D>(&s.norm[..chunk * D], chunk);
-                q8_mat_prepared::<D, D>(w, loff + L_TIME_K, &s.qt, chunk, &mut s.tmp[..chunk * D]);
-                let mut k_idx = active_idx;
-                for local in 0..chunk {
-                    let ki = t + local;
-                    if row_mask[ki] == 0 {
-                        continue;
-                    }
-                    let tok = &mut s.tmp[local * D..(local + 1) * D];
-                    for h in 0..HEADS {
-                        rms_norm_inplace_head(w, loff + L_TIME_KNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
-                    }
-                    apply_time_rope_token(tok, meta.pos_ids[ki], &s.rope_cos, &s.rope_sin, &s.speeds);
-                    for h in 0..HEADS {
-                        let dst_off = h * head_stride + k_idx * HEAD_DIM;
-                        s.k[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
-                    }
-                    k_idx += 1;
-                }
-                q8_mat_prepared::<D, D>(w, loff + L_TIME_V, &s.qt, chunk, &mut s.tmp[..chunk * D]);
-                let mut v_idx = active_idx;
-                for local in 0..chunk {
-                    let ki = t + local;
-                    if row_mask[ki] == 0 {
-                        continue;
-                    }
-                    let tok = &s.tmp[local * D..(local + 1) * D];
-                    for h in 0..HEADS {
-                        let dst_off = h * head_stride + v_idx * HEAD_DIM;
-                        s.v[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
-                    }
-                    v_idx += 1;
-                }
-                active_idx = k_idx;
-                t += chunk;
-            }
-
-            // Pass 2: Project Q, attend, project time.o, and add residual in TILE chunks
-            let mut qi_base = 0;
-            while qi_base < n_out {
-                let ch = (n_out - qi_base).min(TILE);
-                let src_tok = q_start + qi_base;
-                rms_norm_rows::<D>(
-                    w,
-                    loff + L_TIME_NORM,
-                    &s.state[row_off + src_tok * D..row_off + (src_tok + ch) * D],
-                    ch,
-                    &mut s.norm[..ch * D],
-                );
-                s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-                q8_mat_prepared::<D, D>(w, loff + L_TIME_Q, &s.qt, ch, &mut s.q[..ch * D]);
-                for qi in 0..ch {
-                    let tok = &mut s.q[qi * D..(qi + 1) * D];
-                    for h in 0..HEADS {
-                        let gain = read_f32_le(w, loff + L_TIME_LOGN + h * 4);
-                        rms_norm_inplace_head(w, loff + L_TIME_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], logn_base * gain);
-                    }
-                    apply_time_rope_token(tok, meta.pos_ids[src_tok + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
-                }
-                sdpa_heads_hm(
-                    &s.q[..ch * D],
-                    &s.k,
-                    &s.v,
-                    ch,
-                    n_active,
-                    &mut s.norm[..ch * D],
-                    &mut s.scores,
-                );
-                s.qt.prepare::<D>(&s.norm[..ch * D], ch);
-                q8_mat_prepared::<D, D>(w, loff + L_TIME_O, &s.qt, ch, &mut s.tmp[..ch * D]);
-                if is_very_last {
-                    let src_base = row_off + src_tok * D;
-                    let dst_base = r * n_out * D + qi_base * D;
-                    for i in 0..ch * D {
-                        s.state[dst_base + i] = s.state[src_base + i] + s.tmp[i];
-                    }
-                } else {
-                    add_slice(
-                        &mut s.state[row_off + src_tok * D..row_off + (src_tok + ch) * D],
-                        &s.tmp[..ch * D],
+            if SINGLE_PASS_QKV {
+                // Single-pass QKV: 0..q_start computes K,V only; q_start..cur_tokens reuses s.qt for K,V,Q -> s.q_buf
+                let mut active_idx = 0usize;
+                let mut t = 0;
+                while t < cur_tokens {
+                    let end = if t < q_start { q_start } else { cur_tokens };
+                    let chunk = (end - t).min(TILE);
+                    rms_norm_rows::<D>(
+                        w,
+                        loff + L_TIME_NORM,
+                        &s.state[row_off + t * D..row_off + (t + chunk) * D],
+                        chunk,
+                        &mut s.norm[..chunk * D],
                     );
+                    s.qt.prepare::<D>(&s.norm[..chunk * D], chunk);
+                    q8_mat_prepared::<D, D>(w, loff + L_TIME_K, &s.qt, chunk, &mut s.tmp[..chunk * D]);
+                    let mut k_idx = active_idx;
+                    for local in 0..chunk {
+                        let ki = t + local;
+                        if row_mask[ki] == 0 {
+                            continue;
+                        }
+                        let tok = &mut s.tmp[local * D..(local + 1) * D];
+                        for h in 0..HEADS {
+                            rms_norm_inplace_head(w, loff + L_TIME_KNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
+                        }
+                        apply_time_rope_token(tok, meta.pos_ids[ki], &s.rope_cos, &s.rope_sin, &s.speeds);
+                        for h in 0..HEADS {
+                            let dst_off = h * head_stride + k_idx * HEAD_DIM;
+                            s.k[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                        }
+                        k_idx += 1;
+                    }
+                    q8_mat_prepared::<D, D>(w, loff + L_TIME_V, &s.qt, chunk, &mut s.tmp[..chunk * D]);
+                    let mut v_idx = active_idx;
+                    for local in 0..chunk {
+                        let ki = t + local;
+                        if row_mask[ki] == 0 {
+                            continue;
+                        }
+                        let tok = &s.tmp[local * D..(local + 1) * D];
+                        for h in 0..HEADS {
+                            let dst_off = h * head_stride + v_idx * HEAD_DIM;
+                            s.v[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                        }
+                        v_idx += 1;
+                    }
+                    if t >= q_start {
+                        let q_dst = &mut s.q_buf[(t - q_start) * D..(t - q_start + chunk) * D];
+                        q8_mat_prepared::<D, D>(w, loff + L_TIME_Q, &s.qt, chunk, q_dst);
+                        for qi in 0..chunk {
+                            let tok = &mut q_dst[qi * D..(qi + 1) * D];
+                            for h in 0..HEADS {
+                                let gain = read_f32_le(w, loff + L_TIME_LOGN + h * 4);
+                                rms_norm_inplace_head(w, loff + L_TIME_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], logn_base * gain);
+                            }
+                            apply_time_rope_token(tok, meta.pos_ids[t + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
+                        }
+                    }
+                    active_idx = k_idx;
+                    t += chunk;
                 }
-                qi_base += ch;
+
+                sdpa_heads_hm_inplace(&mut s.q_buf[..n_out * D], &s.k, &s.v, n_out, n_active, &mut s.scores);
+
+                let mut qi_base = 0;
+                while qi_base < n_out {
+                    let ch = (n_out - qi_base).min(TILE);
+                    let src_tok = q_start + qi_base;
+                    s.qt.prepare::<D>(&s.q_buf[qi_base * D..(qi_base + ch) * D], ch);
+                    q8_mat_prepared::<D, D>(w, loff + L_TIME_O, &s.qt, ch, &mut s.tmp[..ch * D]);
+                    if is_very_last {
+                        let src_base = row_off + src_tok * D;
+                        let dst_base = r * n_out * D + qi_base * D;
+                        for i in 0..ch * D {
+                            s.state[dst_base + i] = s.state[src_base + i] + s.tmp[i];
+                        }
+                    } else {
+                        add_slice(
+                            &mut s.state[row_off + src_tok * D..row_off + (src_tok + ch) * D],
+                            &s.tmp[..ch * D],
+                        );
+                    }
+                    qi_base += ch;
+                }
+            } else {
+                // Two-pass QKV (c3-small-front / c3-small-back) to stay strictly < 96 MB
+                let mut active_idx = 0usize;
+                let mut t = 0;
+                while t < cur_tokens {
+                    let chunk = (cur_tokens - t).min(TILE);
+                    rms_norm_rows::<D>(
+                        w,
+                        loff + L_TIME_NORM,
+                        &s.state[row_off + t * D..row_off + (t + chunk) * D],
+                        chunk,
+                        &mut s.norm[..chunk * D],
+                    );
+                    s.qt.prepare::<D>(&s.norm[..chunk * D], chunk);
+                    q8_mat_prepared::<D, D>(w, loff + L_TIME_K, &s.qt, chunk, &mut s.tmp[..chunk * D]);
+                    let mut k_idx = active_idx;
+                    for local in 0..chunk {
+                        let ki = t + local;
+                        if row_mask[ki] == 0 {
+                            continue;
+                        }
+                        let tok = &mut s.tmp[local * D..(local + 1) * D];
+                        for h in 0..HEADS {
+                            rms_norm_inplace_head(w, loff + L_TIME_KNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
+                        }
+                        apply_time_rope_token(tok, meta.pos_ids[ki], &s.rope_cos, &s.rope_sin, &s.speeds);
+                        for h in 0..HEADS {
+                            let dst_off = h * head_stride + k_idx * HEAD_DIM;
+                            s.k[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                        }
+                        k_idx += 1;
+                    }
+                    q8_mat_prepared::<D, D>(w, loff + L_TIME_V, &s.qt, chunk, &mut s.tmp[..chunk * D]);
+                    let mut v_idx = active_idx;
+                    for local in 0..chunk {
+                        let ki = t + local;
+                        if row_mask[ki] == 0 {
+                            continue;
+                        }
+                        let tok = &s.tmp[local * D..(local + 1) * D];
+                        for h in 0..HEADS {
+                            let dst_off = h * head_stride + v_idx * HEAD_DIM;
+                            s.v[dst_off..dst_off + HEAD_DIM].copy_from_slice(&tok[h * HEAD_DIM..(h + 1) * HEAD_DIM]);
+                        }
+                        v_idx += 1;
+                    }
+                    active_idx = k_idx;
+                    t += chunk;
+                }
+
+                let mut qi_base = 0;
+                while qi_base < n_out {
+                    let ch = (n_out - qi_base).min(TILE);
+                    let src_tok = q_start + qi_base;
+                    rms_norm_rows::<D>(
+                        w,
+                        loff + L_TIME_NORM,
+                        &s.state[row_off + src_tok * D..row_off + (src_tok + ch) * D],
+                        ch,
+                        &mut s.norm[..ch * D],
+                    );
+                    s.qt.prepare::<D>(&s.norm[..ch * D], ch);
+                    q8_mat_prepared::<D, D>(w, loff + L_TIME_Q, &s.qt, ch, &mut s.q[..ch * D]);
+                    for qi in 0..ch {
+                        let tok = &mut s.q[qi * D..(qi + 1) * D];
+                        for h in 0..HEADS {
+                            let gain = read_f32_le(w, loff + L_TIME_LOGN + h * 4);
+                            rms_norm_inplace_head(w, loff + L_TIME_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], logn_base * gain);
+                        }
+                        apply_time_rope_token(tok, meta.pos_ids[src_tok + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
+                    }
+                    sdpa_heads_hm_inplace(&mut s.q[..ch * D], &s.k, &s.v, ch, n_active, &mut s.scores);
+                    s.qt.prepare::<D>(&s.q[..ch * D], ch);
+                    q8_mat_prepared::<D, D>(w, loff + L_TIME_O, &s.qt, ch, &mut s.tmp[..ch * D]);
+                    if is_very_last {
+                        let src_base = row_off + src_tok * D;
+                        let dst_base = r * n_out * D + qi_base * D;
+                        for i in 0..ch * D {
+                            s.state[dst_base + i] = s.state[src_base + i] + s.tmp[i];
+                        }
+                    } else {
+                        add_slice(
+                            &mut s.state[row_off + src_tok * D..row_off + (src_tok + ch) * D],
+                            &s.tmp[..ch * D],
+                        );
+                    }
+                    qi_base += ch;
+                }
             }
         }
         cur_tokens = n_out;
@@ -1791,16 +1871,15 @@ fn run_encoder_layers(w: &[u8], meta: &RunMeta, s: &mut Scratch) -> usize {
                     v_idx += 1;
                 }
 
-                sdpa_heads_hm(
-                    &s.q[..n_rows * D],
+                sdpa_heads_hm_inplace(
+                    &mut s.q[..n_rows * D],
                     &s.k,
                     &s.v,
                     n_rows,
                     n_active,
-                    &mut s.norm[..n_rows * D],
                     &mut s.scores,
                 );
-                s.qt.prepare::<D>(&s.norm[..n_rows * D], n_rows);
+                s.qt.prepare::<D>(&s.q[..n_rows * D], n_rows);
                 q8_mat_prepared::<D, D>(w, loff + L_GRP_O, &s.qt, n_rows, &mut s.tmp[..n_rows * D]);
                 for r in 0..n_rows {
                     add_slice(
@@ -2469,8 +2548,8 @@ fn run_aggregation_head(
                 }
                 apply_time_rope_token(tok, pos_ids[qi_base + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
             }
-            sdpa_heads_hm(&s.q[..ch * D], k_heads, v_heads, ch, n_active, &mut s.norm[..ch * D], &mut s.scores);
-            s.qt.prepare::<D>(&s.norm[..ch * D], ch);
+            sdpa_heads_hm_inplace(&mut s.q[..ch * D], k_heads, v_heads, ch, n_active, &mut s.scores);
+            s.qt.prepare::<D>(&s.q[..ch * D], ch);
             agg_q_mat_prepared::<D, D>(w, aoff + A_ATTN_O, &s.qt, ch, &mut s.tmp[..ch * D]);
             add_slice(&mut hidden[qi_base * D..(qi_base + ch) * D], &s.tmp[..ch * D]);
             qi_base += ch;
