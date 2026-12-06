@@ -31,6 +31,8 @@ export const QUANTILES_103 = Object.freeze([
 ]);
 
 export const DEFAULT_QUANTILES = Object.freeze([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]);
+const DEFAULT_EXACT_IDX = Int32Array.from([11, 21, 31, 41, 51, 61, 71, 81, 91]);
+const QUANTILE_INDEX_MAP = new Map(QUANTILES_103.map((v, i) => [v, i]));
 
 export const STATEMENT_TYPES = Object.freeze([
   'spike',
@@ -93,8 +95,30 @@ function decodeBase64F16(b64, expectedCount) {
   return out;
 }
 
-function isValidNumberOrNull(v) {
-  return v === null || (typeof v === 'number' && Number.isFinite(Math.fround(v)));
+function parseFloat32Row(row, expectedLen, errMsg, requireObserved) {
+  if (!Array.isArray(row) || row.length !== expectedLen) {
+    throw new InputError(errMsg);
+  }
+  const out = new Float32Array(expectedLen);
+  let hasObs = false;
+  for (let i = 0; i < expectedLen; i++) {
+    const v = row[i];
+    if (v === null) {
+      out[i] = NaN;
+    } else if (typeof v === 'number') {
+      out[i] = v;
+      if (!Number.isFinite(out[i])) {
+        throw new InputError(errMsg);
+      }
+      hasObs = true;
+    } else {
+      throw new InputError(errMsg);
+    }
+  }
+  if (requireObserved && !hasObs) {
+    throw new InputError(errMsg);
+  }
+  return out;
 }
 
 function normalizeRatios(sentence) {
@@ -448,68 +472,91 @@ async function readForecastInput(request) {
     throw new InputError(`horizon must be an integer in [1, ${MAX_HORIZON}]`);
   }
 
-  let seriesRows;
+  let contextRows;
+  let ctxLen;
+  let nTargets;
   let isUnivariateShorthand = false;
   if (data.history !== undefined && data.series !== undefined) {
     throw new InputError('Provide either history or series, not both');
   } else if (data.history !== undefined) {
     isUnivariateShorthand = true;
-    if (!Array.isArray(data.history) || data.history.length < 1 || data.history.length > MAX_CONTEXT ||
-        !data.history.every(isValidNumberOrNull) || !data.history.some(v => v !== null)) {
+    if (!Array.isArray(data.history) || data.history.length < 1 || data.history.length > MAX_CONTEXT) {
       throw new InputError(`history must contain 1–${MAX_CONTEXT} finite float32 values (with at least one observed value)`);
     }
-    seriesRows = [data.history];
+    ctxLen = data.history.length;
+    nTargets = data.targets === undefined ? 1 : data.targets;
+    if (!Number.isInteger(nTargets) || nTargets !== 1) {
+      throw new InputError('targets must be an integer in [1, 1]');
+    }
+    if (nTargets * horizon > MAX_TARGET_HORIZON) {
+      throw new InputError(`targets * horizon (${nTargets * horizon}) exceeds ${MAX_TARGET_HORIZON}`);
+    }
+    contextRows = [
+      parseFloat32Row(
+        data.history,
+        ctxLen,
+        `history must contain 1–${MAX_CONTEXT} finite float32 values (with at least one observed value)`,
+        true,
+      ),
+    ];
   } else if (data.series !== undefined) {
     if (!Array.isArray(data.series) || data.series.length < 1 || data.series.length > MAX_ROWS) {
       throw new InputError(`series must be an array of 1–${MAX_ROWS} rows`);
     }
-    const ctxLen = Array.isArray(data.series[0]) ? data.series[0].length : 0;
+    const nRows = data.series.length;
+    ctxLen = Array.isArray(data.series[0]) ? data.series[0].length : 0;
     if (ctxLen < 1 || ctxLen > MAX_CONTEXT) {
       throw new InputError(`Each series row must contain 1–${MAX_CONTEXT} values`);
     }
-    for (let r = 0; r < data.series.length; r++) {
-      const row = data.series[r];
-      if (!Array.isArray(row) || row.length !== ctxLen || !row.every(isValidNumberOrNull)) {
-        throw new InputError(`series[${r}] must contain ${ctxLen} finite float32 values or nulls`);
-      }
+    nTargets = data.targets === undefined ? 1 : data.targets;
+    if (!Number.isInteger(nTargets) || nTargets < 1 || nTargets > Math.min(MAX_TARGETS, nRows)) {
+      throw new InputError(`targets must be an integer in [1, ${Math.min(MAX_TARGETS, nRows)}]`);
     }
-    seriesRows = data.series;
+    if (nTargets * horizon > MAX_TARGET_HORIZON) {
+      throw new InputError(`targets * horizon (${nTargets * horizon}) exceeds ${MAX_TARGET_HORIZON}`);
+    }
+    contextRows = new Array(nRows);
+    for (let r = 0; r < nRows; r++) {
+      contextRows[r] = parseFloat32Row(
+        data.series[r],
+        ctxLen,
+        r < nTargets
+          ? `series[${r}] must contain ${ctxLen} finite float32 values or nulls (with at least one observed value)`
+          : `series[${r}] must contain ${ctxLen} finite float32 values or nulls`,
+        r < nTargets,
+      );
+    }
   } else {
     throw new InputError('Provide history or series, plus horizon');
   }
 
-  const ctxLen = seriesRows[0].length;
-  const nTargets = data.targets === undefined ? 1 : data.targets;
-  if (!Number.isInteger(nTargets) || nTargets < 1 || nTargets > Math.min(MAX_TARGETS, seriesRows.length)) {
-    throw new InputError(`targets must be an integer in [1, ${Math.min(MAX_TARGETS, seriesRows.length)}]`);
-  }
-  if (nTargets * horizon > MAX_TARGET_HORIZON) {
-    throw new InputError(`targets * horizon (${nTargets * horizon}) exceeds ${MAX_TARGET_HORIZON}`);
-  }
-  for (let r = 0; r < nTargets; r++) {
-    if (!seriesRows[r].some(v => v !== null)) {
-      throw new InputError(`Target row ${r} must contain at least one observed value`);
+  const nRows = contextRows.length;
+  const futureCov = new Array(nRows);
+  const fcInput = data.future_covariates;
+  if (fcInput !== undefined && fcInput !== null) {
+    if (!Array.isArray(fcInput) || fcInput.length > nRows) {
+      throw new InputError(`future_covariates must be an array of up to ${nRows} rows`);
     }
-  }
-
-  const futureCov = Array.from({length: seriesRows.length}, () => {
-    const a = new Float32Array(horizon);
-    a.fill(NaN);
-    return a;
-  });
-  if (data.future_covariates !== undefined && data.future_covariates !== null) {
-    if (!Array.isArray(data.future_covariates) || data.future_covariates.length > seriesRows.length) {
-      throw new InputError(`future_covariates must be an array of up to ${seriesRows.length} rows`);
+    for (let r = 0; r < nRows; r++) {
+      const fc = r < fcInput.length ? fcInput[r] : null;
+      if (fc === null || fc === undefined) {
+        const a = new Float32Array(horizon);
+        a.fill(NaN);
+        futureCov[r] = a;
+      } else {
+        futureCov[r] = parseFloat32Row(
+          fc,
+          horizon,
+          `future_covariates[${r}] must be null or an array of ${horizon} finite numbers/nulls`,
+          false,
+        );
+      }
     }
-    for (let r = 0; r < data.future_covariates.length; r++) {
-      const fc = data.future_covariates[r];
-      if (fc === null || fc === undefined) continue;
-      if (!Array.isArray(fc) || fc.length !== horizon || !fc.every(isValidNumberOrNull)) {
-        throw new InputError(`future_covariates[${r}] must be null or an array of ${horizon} finite numbers/nulls`);
-      }
-      for (let t = 0; t < horizon; t++) {
-        futureCov[r][t] = fc[t] === null ? NaN : fc[t];
-      }
+  } else {
+    for (let r = 0; r < nRows; r++) {
+      const a = new Float32Array(horizon);
+      a.fill(NaN);
+      futureCov[r] = a;
     }
   }
 
@@ -520,9 +567,9 @@ async function readForecastInput(request) {
 
   const quantiles = parseQuantiles(data.quantiles);
   const aggMask = parseAggregation(data.aggregation, horizon);
-  const steering = parseSteering(data.steering, seriesRows.length, nTargets, horizon);
+  const steering = parseSteering(data.steering, nRows, nTargets, horizon);
 
-  let totalRows = seriesRows.length;
+  let totalRows = nRows;
   let maxTextSlots = 1;
   if (steering) {
     if (steering.kind === 'preembedded') {
@@ -544,7 +591,6 @@ async function readForecastInput(request) {
     throw new InputError('clip_nonnegative and snap_integers must be booleans');
   }
 
-  const contextRows = seriesRows.map(row => Float32Array.from(row, v => (v === null ? NaN : v)));
   return {
     contextRows,
     futureCov,
@@ -768,69 +814,199 @@ function interpolateQuantile(q103, qTarget) {
   return q103[lo] + w * (q103[hi] - q103[lo]);
 }
 
+function findExactQuantileIdx(q) {
+  const hit = QUANTILE_INDEX_MAP.get(q);
+  if (hit !== undefined) return hit;
+  let lo = 0;
+  let hi = Q_COUNT - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const v = QUANTILES_103[mid];
+    if (Math.abs(v - q) < 1e-9) return mid;
+    if (v < q) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return -1;
+}
+
 function extractRequestedQuantiles(raw103, nTargets, horizon, requested) {
-  const exactIdx = requested.map(q => QUANTILES_103.findIndex(v => Math.abs(v - q) < 1e-9));
-  const allExact = exactIdx.every(idx => idx >= 0);
-  const perTarget = [];
+  const perTarget = new Array(nTargets);
+  if (requested === DEFAULT_QUANTILES) {
+    const o0 = 11 * horizon;
+    const o1 = 21 * horizon;
+    const o2 = 31 * horizon;
+    const o3 = 41 * horizon;
+    const o4 = 51 * horizon;
+    const o5 = 61 * horizon;
+    const o6 = 71 * horizon;
+    const o7 = 81 * horizon;
+    const o8 = 91 * horizon;
+    for (let r = 0; r < nTargets; r++) {
+      const rBase = r * Q_COUNT * horizon;
+      const b0 = rBase + o0;
+      const b1 = rBase + o1;
+      const b2 = rBase + o2;
+      const b3 = rBase + o3;
+      const b4 = rBase + o4;
+      const b5 = rBase + o5;
+      const b6 = rBase + o6;
+      const b7 = rBase + o7;
+      const b8 = rBase + o8;
+      const rows = new Array(horizon);
+      for (let t = 0; t < horizon; t++) {
+        rows[t] = [
+          raw103[b0 + t],
+          raw103[b1 + t],
+          raw103[b2 + t],
+          raw103[b3 + t],
+          raw103[b4 + t],
+          raw103[b5 + t],
+          raw103[b6 + t],
+          raw103[b7 + t],
+          raw103[b8 + t],
+        ];
+      }
+      perTarget[r] = rows;
+    }
+    return perTarget;
+  }
+  if (requested === QUANTILES_103) {
+    for (let r = 0; r < nTargets; r++) {
+      const rBase = r * Q_COUNT * horizon;
+      const rows = new Array(horizon);
+      for (let t = 0; t < horizon; t++) {
+        const stepVals = new Array(Q_COUNT);
+        let off = rBase + t;
+        for (let q = 0; q < Q_COUNT; q++) {
+          stepVals[q] = raw103[off];
+          off += horizon;
+        }
+        rows[t] = stepVals;
+      }
+      perTarget[r] = rows;
+    }
+    return perTarget;
+  }
+
+  const nReq = requested.length;
+  const exactOffsets = new Int32Array(nReq);
+  let allExact = true;
+  for (let k = 0; k < nReq; k++) {
+    const idx = findExactQuantileIdx(requested[k]);
+    if (idx < 0) {
+      allExact = false;
+      break;
+    }
+    exactOffsets[k] = idx * horizon;
+  }
   const tmp103 = allExact ? null : new Float64Array(Q_COUNT);
   for (let r = 0; r < nTargets; r++) {
     const rBase = r * Q_COUNT * horizon;
     const rows = new Array(horizon);
     for (let t = 0; t < horizon; t++) {
-      const stepVals = new Array(requested.length);
+      const stepVals = new Array(nReq);
       if (allExact) {
-        for (let k = 0; k < requested.length; k++) {
-          stepVals[k] = raw103[rBase + exactIdx[k] * horizon + t];
+        const rtBase = rBase + t;
+        for (let k = 0; k < nReq; k++) {
+          stepVals[k] = raw103[rtBase + exactOffsets[k]];
         }
       } else {
-        for (let q = 0; q < Q_COUNT; q++) tmp103[q] = raw103[rBase + q * horizon + t];
-        for (let k = 0; k < requested.length; k++) stepVals[k] = interpolateQuantile(tmp103, requested[k]);
+        let off = rBase + t;
+        for (let q = 0; q < Q_COUNT; q++) {
+          tmp103[q] = raw103[off];
+          off += horizon;
+        }
+        for (let k = 0; k < nReq; k++) stepVals[k] = interpolateQuantile(tmp103, requested[k]);
       }
       rows[t] = stepVals;
     }
-    perTarget.push(rows);
+    perTarget[r] = rows;
   }
   return perTarget;
 }
 
 function extractRequestedAgg(aggRaw, nTargets, requested) {
-  const exactIdx = requested.map(q => QUANTILES_103.findIndex(v => Math.abs(v - q) < 1e-9));
-  const allExact = exactIdx.every(idx => idx >= 0);
   const names = ['sum', 'max', 'min'];
-  const perTarget = [];
+  const perTarget = new Array(nTargets);
+  if (requested === DEFAULT_QUANTILES) {
+    for (let r = 0; r < nTargets; r++) {
+      const obj = {};
+      for (let a = 0; a < 3; a++) {
+        const base = (r * 3 + a) * Q_COUNT;
+        obj[names[a]] = [
+          aggRaw[base + 11],
+          aggRaw[base + 21],
+          aggRaw[base + 31],
+          aggRaw[base + 41],
+          aggRaw[base + 51],
+          aggRaw[base + 61],
+          aggRaw[base + 71],
+          aggRaw[base + 81],
+          aggRaw[base + 91],
+        ];
+      }
+      perTarget[r] = obj;
+    }
+    return perTarget;
+  }
+  if (requested === QUANTILES_103) {
+    for (let r = 0; r < nTargets; r++) {
+      const obj = {};
+      for (let a = 0; a < 3; a++) {
+        const base = (r * 3 + a) * Q_COUNT;
+        obj[names[a]] = Array.from(aggRaw.subarray(base, base + Q_COUNT));
+      }
+      perTarget[r] = obj;
+    }
+    return perTarget;
+  }
+
+  const nReq = requested.length;
+  const exactIdx = new Int32Array(nReq);
+  let allExact = true;
+  for (let k = 0; k < nReq; k++) {
+    const idx = findExactQuantileIdx(requested[k]);
+    if (idx < 0) {
+      allExact = false;
+      break;
+    }
+    exactIdx[k] = idx;
+  }
   const tmp103 = allExact ? null : new Float64Array(Q_COUNT);
   for (let r = 0; r < nTargets; r++) {
     const obj = {};
     for (let a = 0; a < 3; a++) {
       const base = (r * 3 + a) * Q_COUNT;
-      const arr = new Array(requested.length);
+      const arr = new Array(nReq);
       if (allExact) {
-        for (let k = 0; k < requested.length; k++) arr[k] = aggRaw[base + exactIdx[k]];
+        for (let k = 0; k < nReq; k++) arr[k] = aggRaw[base + exactIdx[k]];
       } else {
         for (let q = 0; q < Q_COUNT; q++) tmp103[q] = aggRaw[base + q];
-        for (let k = 0; k < requested.length; k++) arr[k] = interpolateQuantile(tmp103, requested[k]);
+        for (let k = 0; k < nReq; k++) arr[k] = interpolateQuantile(tmp103, requested[k]);
       }
       obj[names[a]] = arr;
     }
-    perTarget.push(obj);
+    perTarget[r] = obj;
   }
   return perTarget;
 }
 
 function applyPostProcessing(raw103, contextRows, nTargets, horizon, {floor, ceiling, clipNonnegative, snapIntegers}) {
+  if (!clipNonnegative && !snapIntegers && !floor && !ceiling) return;
   for (let r = 0; r < nTargets; r++) {
     const rBase = r * Q_COUNT * horizon;
-    const ctx = contextRows[r];
-    let allNonneg = true;
-    let allInt = true;
-    for (let i = 0; i < ctx.length; i++) {
-      const v = ctx[i];
-      if (!Number.isFinite(v)) continue;
-      if (v < 0) allNonneg = false;
-      if (v !== Math.round(v)) allInt = false;
+    let doClip = clipNonnegative;
+    let doSnap = snapIntegers;
+    if (doClip || doSnap) {
+      const ctx = contextRows[r];
+      for (let i = 0; i < ctx.length; i++) {
+        const v = ctx[i];
+        if (!Number.isFinite(v)) continue;
+        if (doClip && v < 0) doClip = false;
+        if (doSnap && v !== Math.round(v)) doSnap = false;
+        if (!doClip && !doSnap) break;
+      }
     }
-    const doClip = clipNonnegative && allNonneg;
-    const doSnap = snapIntegers && allInt;
     const fl = floor ? floor[r] : null;
     const ce = ceiling ? ceiling[r] : null;
     if (!doClip && !doSnap && !fl && !ce) continue;
