@@ -288,18 +288,21 @@ fn f32_to_f16(val: f32) -> u16 {
 }
 
 #[inline(always)]
+unsafe fn f16x4_vec_to_f32x4(h_u16: v128) -> v128 {
+    let h = u32x4_extend_low_u16x8(h_u16);
+    let sign = u32x4_shl(v128_and(h, u32x4_splat(0x8000)), 16);
+    let abs_h = v128_and(h, u32x4_splat(0x7fff));
+    let norm = u32x4_add(u32x4_shl(abs_h, 13), u32x4_splat(0x3800_0000));
+    let sub = f32x4_mul(
+        f32x4_convert_u32x4(abs_h),
+        f32x4_splat(1.0 / 16_777_216.0),
+    );
+    v128_or(sign, v128_bitselect(sub, norm, u32x4_lt(abs_h, u32x4_splat(0x0400))))
+}
+
+#[inline(always)]
 unsafe fn f16x4_load_to_f32x4(p: *const u8) -> v128 {
-    unsafe {
-        let h = u32x4_extend_low_u16x8(v128_load64_zero(p.cast()));
-        let sign = u32x4_shl(v128_and(h, u32x4_splat(0x8000)), 16);
-        let abs_h = v128_and(h, u32x4_splat(0x7fff));
-        let norm = u32x4_add(u32x4_shl(abs_h, 13), u32x4_splat(0x3800_0000));
-        let sub = f32x4_mul(
-            f32x4_convert_u32x4(abs_h),
-            f32x4_splat(1.0 / 16_777_216.0),
-        );
-        v128_or(sign, v128_bitselect(sub, norm, u32x4_lt(abs_h, u32x4_splat(0x0400))))
-    }
+    unsafe { f16x4_vec_to_f32x4(v128_load64_zero(p.cast())) }
 }
 
 #[inline(always)]
@@ -624,8 +627,41 @@ fn fp16_mat_bias<const IN: usize, const OUT: usize>(
                 break;
             }
         }
+    } else if IN == FRAME_IN {
+        for t in 0..n {
+            let xr = &x[t * IN..(t + 1) * IN];
+            let yr = &mut y[t * OUT..(t + 1) * OUT];
+            unsafe {
+                let xp = xr.as_ptr();
+                let x0 = v128_load(xp.cast());
+                let x1 = v128_load(xp.add(4).cast());
+                let x2 = f32x4(xr[8], xr[9], xr[10], 0.0);
+                let w_base = w_slice.as_ptr();
+                let b_base = b_slice.as_ptr();
+                for r in 0..OUT {
+                    let wp = w_base.add(r * 22);
+                    let w0 = f16x4_load_to_f32x4(wp);
+                    let w1 = f16x4_load_to_f32x4(wp.add(8));
+                    let h2_lo = v128_load32_zero(wp.add(16).cast());
+                    let h2_hi = u16::from_le_bytes(*(wp.add(20) as *const [u8; 2]));
+                    let w2 = f16x4_vec_to_f32x4(i16x8_replace_lane::<2>(h2_lo, h2_hi as i16));
+                    let sum_v = f32x4_add(
+                        f32x4_add(f32x4_mul(w0, x0), f32x4_mul(w1, x1)),
+                        f32x4_mul(w2, x2),
+                    );
+                    let dot = (f32x4_extract_lane::<0>(sum_v) + f32x4_extract_lane::<1>(sum_v))
+                        + (f32x4_extract_lane::<2>(sum_v) + f32x4_extract_lane::<3>(sum_v));
+                    let bias = f32::from_le_bytes(*(b_base.add(r * 4) as *const [u8; 4]));
+                    if add {
+                        yr[r] += dot + bias;
+                    } else {
+                        yr[r] = dot + bias;
+                    }
+                }
+            }
+        }
     } else {
-        // Tiny non-multiple-of-16 input (e.g. FrameToken IN=11, only 1 token/row)
+        // Tiny non-multiple-of-16 input fallback
         for t in 0..n {
             let xr = &x[t * IN..(t + 1) * IN];
             let yr = &mut y[t * OUT..(t + 1) * OUT];
