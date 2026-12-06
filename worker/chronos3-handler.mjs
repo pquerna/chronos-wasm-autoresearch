@@ -530,18 +530,17 @@ async function readForecastInput(request) {
   }
 
   const nRows = contextRows.length;
-  const futureCov = new Array(nRows);
+  let futureCov = null;
   const fcInput = data.future_covariates;
   if (fcInput !== undefined && fcInput !== null) {
     if (!Array.isArray(fcInput) || fcInput.length > nRows) {
       throw new InputError(`future_covariates must be an array of up to ${nRows} rows`);
     }
+    futureCov = new Array(nRows);
     for (let r = 0; r < nRows; r++) {
       const fc = r < fcInput.length ? fcInput[r] : null;
       if (fc === null || fc === undefined) {
-        const a = new Float32Array(horizon);
-        a.fill(NaN);
-        futureCov[r] = a;
+        futureCov[r] = null;
       } else {
         futureCov[r] = parseFloat32Row(
           fc,
@@ -550,12 +549,6 @@ async function readForecastInput(request) {
           false,
         );
       }
-    }
-  } else {
-    for (let r = 0; r < nRows; r++) {
-      const a = new Float32Array(horizon);
-      a.fill(NaN);
-      futureCov[r] = a;
     }
   }
 
@@ -661,7 +654,7 @@ async function resolveSteering(input, env) {
 
   const baseN = contextRows.length;
   const allContext = [...contextRows];
-  const allFuture = [...futureCov];
+  const allFuture = futureCov ? [...futureCov] : new Array(baseN).fill(null);
   let texts;
   let rowTags;
   const rowHints = Array.from({length: baseN}, () => []);
@@ -1139,12 +1132,12 @@ function writeFrontInputs(engine, {contextRows, futureCov, ctxLen, horizon, hasT
     !Number.isInteger(horizon) || horizon < 1 || horizon > MAX_HORIZON ||
     nRows * ctxLen > MAX_ROWS * MAX_CONTEXT ||
     nRows * horizon > MAX_ROWS * MAX_HORIZON ||
-    futureCov.length !== nRows
+    (futureCov !== null && futureCov.length !== nRows)
   ) {
     throw new InputError('WASM front input dimensions exceed buffer capacity');
   }
   for (let r = 0; r < nRows; r++) {
-    if (contextRows[r].length !== ctxLen || futureCov[r].length !== horizon) {
+    if (contextRows[r].length !== ctxLen || (futureCov !== null && futureCov[r] !== null && futureCov[r].length !== horizon)) {
       throw new InputError('WASM front row length mismatch');
     }
   }
@@ -1178,8 +1171,16 @@ function writeFrontInputs(engine, {contextRows, futureCov, ctxLen, horizon, hasT
     ctxDst.set(contextRows[r], r * ctxLen);
   }
   const futDst = new Float32Array(engine.memory.buffer, engine.future_cov_ptr(), nRows * horizon);
-  for (let r = 0; r < nRows; r++) {
-    futDst.set(futureCov[r], r * horizon);
+  if (futureCov === null) {
+    futDst.fill(NaN);
+  } else {
+    for (let r = 0; r < nRows; r++) {
+      if (futureCov[r] === null) {
+        futDst.fill(NaN, r * horizon, (r + 1) * horizon);
+      } else {
+        futDst.set(futureCov[r], r * horizon);
+      }
+    }
   }
   if (hasText) {
     new Uint32Array(engine.memory.buffer, engine.text_counts_ptr(), nRows).set(textCounts);
@@ -1353,7 +1354,7 @@ function buildRuntime({module, artifact, role}) {
     if (doUpsample) {
       const keep = Math.min(UPSAMPLING_MAX_HISTORY, MAX_CONTEXT / UPSAMPLING_FACTOR);
       passCtx = resolved.contextRows.map(r => repeatInterleave(r.subarray(Math.max(0, r.length - keep)), UPSAMPLING_FACTOR));
-      passFut = resolved.futureCov.map(r => repeatInterleave(r, UPSAMPLING_FACTOR));
+      passFut = resolved.futureCov ? resolved.futureCov.map(r => (r ? repeatInterleave(r, UPSAMPLING_FACTOR) : null)) : null;
       passCtxLen = passCtx[0].length;
       passHorizon = horizon * UPSAMPLING_FACTOR;
     }
@@ -1384,7 +1385,7 @@ function buildRuntime({module, artifact, role}) {
       const negRes = await executeSinglePass(eng, {
         ...basePass,
         contextRows: passCtx.map(negateArray),
-        futureCov: passFut.map(negateArray),
+        futureCov: passFut ? passFut.map(r => (r ? negateArray(r) : null)) : null,
         ctxLen: passCtxLen,
         horizon: passHorizon,
       }, env);
