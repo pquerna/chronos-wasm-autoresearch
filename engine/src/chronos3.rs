@@ -6205,37 +6205,24 @@ pub extern "C" fn reserve_weights(size: usize) -> *mut u8 {
 }
 
 #[cfg(feature = "c3-mini")]
-unsafe fn repack_q8_slice_to_blk4(src: *const u8, dst: *mut u8, sw_dst: *mut i16, out_dim: usize, in_dim: usize) {
+#[inline(never)]
+fn compute_q8_blk4_sum_w(w: &[u8], mat_off: usize, sum_w: &mut [i16], sum_off: usize, out_dim: usize, in_dim: usize) {
     let ng = in_dim / 64;
-    let scales_bytes = out_dim * ng * 2;
-    let s_src = src;
-    let q_src = unsafe { src.add(scales_bytes) };
     let blk_bytes = ng * 264;
     let nb = out_dim / 4;
     unsafe {
+        let base = w.as_ptr().add(mat_off);
+        let sw_base = sum_w.as_mut_ptr().add(sum_off);
         for rb in 0..nb {
-            let r = rb * 4;
-            let blk_dst = dst.add(rb * blk_bytes);
-            let s_dst = blk_dst;
-            let q_dst = blk_dst.add(ng * 8);
-            let sw_blk = sw_dst.add(rb * ng * 4);
+            let q_base = base.add(rb * blk_bytes + ng * 8);
+            let sw_blk = sw_base.add(rb * ng * 4);
             for g in 0..ng {
-                let mut sc = v128_load16_lane::<0>(i16x8_splat(0), s_src.add((r * ng + g) * 2).cast());
-                sc = v128_load16_lane::<1>(sc, s_src.add(((r + 1) * ng + g) * 2).cast());
-                sc = v128_load16_lane::<2>(sc, s_src.add(((r + 2) * ng + g) * 2).cast());
-                sc = v128_load16_lane::<3>(sc, s_src.add(((r + 3) * ng + g) * 2).cast());
-                *(s_dst.add(g * 8) as *mut u64) = i64x2_extract_lane::<0>(sc) as u64;
                 for rs in 0..4 {
-                    let sr = q_src.add((r + rs) * in_dim + g * 64);
-                    let dr = q_dst.add(g * 256 + rs * 64);
+                    let sr = q_base.add(g * 256 + rs * 64);
                     let q0 = v128_load(sr.cast());
                     let q1 = v128_load(sr.add(16).cast());
                     let q2 = v128_load(sr.add(32).cast());
                     let q3 = v128_load(sr.add(48).cast());
-                    v128_store(dr.cast(), q0);
-                    v128_store(dr.add(16).cast(), q1);
-                    v128_store(dr.add(32).cast(), q2);
-                    v128_store(dr.add(48).cast(), q3);
                     let p01 = i16x8_add(i16x8_extadd_pairwise_i8x16(q0), i16x8_extadd_pairwise_i8x16(q1));
                     let p23 = i16x8_add(i16x8_extadd_pairwise_i8x16(q2), i16x8_extadd_pairwise_i8x16(q3));
                     let s4 = i32x4_extadd_pairwise_i16x8(i16x8_add(p01, p23));
@@ -6245,37 +6232,6 @@ unsafe fn repack_q8_slice_to_blk4(src: *const u8, dst: *mut u8, sw_dst: *mut i16
                 }
             }
         }
-    }
-}
-
-#[cfg(feature = "c3-mini")]
-fn repack_q8_to_blk4(w: &mut [u8], mat_off: usize, sum_w: &mut [i16], sum_off: usize, out_dim: usize, in_dim: usize, scratch: &mut [u8]) {
-    let total = q8_bytes(out_dim, in_dim);
-    scratch[..total].copy_from_slice(&w[mat_off..mat_off + total]);
-    unsafe {
-        repack_q8_slice_to_blk4(
-            scratch.as_ptr(),
-            w.as_mut_ptr().add(mat_off),
-            sum_w.as_mut_ptr().add(sum_off),
-            out_dim,
-            in_dim,
-        );
-    }
-}
-
-#[cfg(feature = "c3-mini")]
-fn repack_q8_kvq_to_blk4(w: &mut [u8], q_off: usize, sum_w: &mut [i16], sum_off: usize, dim: usize, scratch: &mut [u8]) {
-    let single = q8_bytes(dim, dim);
-    let sw_single = sw_len(dim, dim);
-    scratch[..3 * single].copy_from_slice(&w[q_off..q_off + 3 * single]);
-    unsafe {
-        let sp = scratch.as_ptr();
-        let dp = w.as_mut_ptr().add(q_off);
-        let swp = sum_w.as_mut_ptr().add(sum_off);
-        // [Q, K, V] -> [K, V, Q]
-        repack_q8_slice_to_blk4(sp.add(single), dp, swp, dim, dim);
-        repack_q8_slice_to_blk4(sp.add(2 * single), dp.add(single), swp.add(sw_single), dim, dim);
-        repack_q8_slice_to_blk4(sp, dp.add(2 * single), swp.add(2 * sw_single), dim, dim);
     }
 }
 
@@ -6301,25 +6257,22 @@ pub extern "C" fn finish_weights() -> i32 {
             s.fp32_4out_buf = vec![0.0f32; FP32_4OUT_TOTAL];
             s.q8_sum_w = vec![0i16; SW_TOTAL];
             {
-                let scratch_u8 = unsafe {
-                    std::slice::from_raw_parts_mut(s.fp32_4out_buf.as_mut_ptr() as *mut u8, FP32_4OUT_TOTAL * 4)
-                };
-                repack_q8_to_blk4(&mut s.weights, OFF_IN_OUT_W, &mut s.q8_sum_w, SW_IN_OUT, D, FF, scratch_u8);
-                repack_q8_to_blk4(&mut s.weights, OFF_FRAME_OUT_W, &mut s.q8_sum_w, SW_FRAME_OUT, D, FF, scratch_u8);
-                repack_q8_to_blk4(&mut s.weights, OFF_TEXT_PROJ_HID_W, &mut s.q8_sum_w, SW_TEXT_PROJ_HID, FF, TEXT_EMBED_DIM, scratch_u8);
-                repack_q8_to_blk4(&mut s.weights, OFF_TEXT_PROJ_OUT_W, &mut s.q8_sum_w, SW_TEXT_PROJ_OUT, D, FF, scratch_u8);
-                repack_q8_to_blk4(&mut s.weights, OFF_TEXT_PROJ_RES_W, &mut s.q8_sum_w, SW_TEXT_PROJ_RES, D, TEXT_EMBED_DIM, scratch_u8);
+                compute_q8_blk4_sum_w(&s.weights, OFF_IN_OUT_W, &mut s.q8_sum_w, SW_IN_OUT, D, FF);
+                compute_q8_blk4_sum_w(&s.weights, OFF_FRAME_OUT_W, &mut s.q8_sum_w, SW_FRAME_OUT, D, FF);
+                compute_q8_blk4_sum_w(&s.weights, OFF_TEXT_PROJ_HID_W, &mut s.q8_sum_w, SW_TEXT_PROJ_HID, FF, TEXT_EMBED_DIM);
+                compute_q8_blk4_sum_w(&s.weights, OFF_TEXT_PROJ_OUT_W, &mut s.q8_sum_w, SW_TEXT_PROJ_OUT, D, FF);
+                compute_q8_blk4_sum_w(&s.weights, OFF_TEXT_PROJ_RES_W, &mut s.q8_sum_w, SW_TEXT_PROJ_RES, D, TEXT_EMBED_DIM);
                 for li in 0..NUM_LAYERS {
                     let loff = OFF_LAYERS + li * LAYER_STRIDE;
                     let sw_base = SW_LAYERS + li * SW_LAYER_STRIDE;
-                    repack_q8_kvq_to_blk4(&mut s.weights, loff + L_TIME_Q, &mut s.q8_sum_w, sw_base + SW_L_TIME_KVQ, D, scratch_u8);
-                    repack_q8_to_blk4(&mut s.weights, loff + L_TIME_O, &mut s.q8_sum_w, sw_base + SW_L_TIME_O, D, D, scratch_u8);
-                    repack_q8_kvq_to_blk4(&mut s.weights, loff + L_GRP_Q, &mut s.q8_sum_w, sw_base + SW_L_GRP_KVQ, D, scratch_u8);
-                    repack_q8_to_blk4(&mut s.weights, loff + L_GRP_O, &mut s.q8_sum_w, sw_base + SW_L_GRP_O, D, D, scratch_u8);
-                    repack_q8_to_blk4(&mut s.weights, loff + L_FF_WI, &mut s.q8_sum_w, sw_base + SW_L_FF_WI, FF, D, scratch_u8);
-                    repack_q8_to_blk4(&mut s.weights, loff + L_FF_WO, &mut s.q8_sum_w, sw_base + SW_L_FF_WO, D, FF, scratch_u8);
+                    compute_q8_blk4_sum_w(&s.weights, loff + L_TIME_Q, &mut s.q8_sum_w, sw_base + SW_L_TIME_KVQ, 3 * D, D);
+                    compute_q8_blk4_sum_w(&s.weights, loff + L_TIME_O, &mut s.q8_sum_w, sw_base + SW_L_TIME_O, D, D);
+                    compute_q8_blk4_sum_w(&s.weights, loff + L_GRP_Q, &mut s.q8_sum_w, sw_base + SW_L_GRP_KVQ, 3 * D, D);
+                    compute_q8_blk4_sum_w(&s.weights, loff + L_GRP_O, &mut s.q8_sum_w, sw_base + SW_L_GRP_O, D, D);
+                    compute_q8_blk4_sum_w(&s.weights, loff + L_FF_WI, &mut s.q8_sum_w, sw_base + SW_L_FF_WI, FF, D);
+                    compute_q8_blk4_sum_w(&s.weights, loff + L_FF_WO, &mut s.q8_sum_w, sw_base + SW_L_FF_WO, D, FF);
                 }
-                repack_q8_to_blk4(&mut s.weights, OFF_OUT_HID_W, &mut s.q8_sum_w, SW_OUT_HID, FF, D, scratch_u8);
+                compute_q8_blk4_sum_w(&s.weights, OFF_OUT_HID_W, &mut s.q8_sum_w, SW_OUT_HID, FF, D);
             }
             let blk_bytes = ng * 264;
             for li in 0..NUM_LAYERS {

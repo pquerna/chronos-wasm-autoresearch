@@ -56,7 +56,7 @@ def write_f16(dst, arr):
     dst.write(a.tobytes())
 
 
-def write_q8_g64(dst, arr, pad_cols: int | None = None):
+def write_q8_g64(dst, arr, pad_cols: int | None = None, blk4: bool = False):
     w = np.ascontiguousarray(arr, dtype=np.float64)
     n, m = w.shape
     if pad_cols is not None:
@@ -78,8 +78,16 @@ def write_q8_g64(dst, arr, pad_cols: int | None = None):
     scales_f16 = np.ascontiguousarray(scale.reshape(n, ng), dtype='<f2')
     assert np.isfinite(scales_f16).all(), 'Q8_G64 scale FP16 overflow'
     q_i8 = np.ascontiguousarray(q.astype(np.int8))
-    dst.write(scales_f16.tobytes())
-    dst.write(q_i8.tobytes())
+    if blk4:
+        assert n % 4 == 0, f'Q8_BLK4 requires rows multiple of 4, got {n}'
+        nb = n // 4
+        # Per 4-row block: [ng x 4 f16 scales (ng*8 B)] followed by [ng x 4 x 64 i8 weights (ng*256 B)]
+        s_blk = np.ascontiguousarray(scales_f16.reshape(nb, 4, ng).transpose(0, 2, 1)).view(np.uint8).reshape(nb, ng * 8)
+        q_blk = np.ascontiguousarray(q_i8.reshape(nb, 4, ng, 64).transpose(0, 2, 1, 3)).view(np.uint8).reshape(nb, ng * 256)
+        dst.write(np.ascontiguousarray(np.concatenate([s_blk, q_blk], axis=1)).tobytes())
+    else:
+        dst.write(scales_f16.tobytes())
+        dst.write(q_i8.tobytes())
 
 
 def write_q6_g64(dst, arr, pad_cols: int | None = None):
@@ -118,8 +126,9 @@ def write_q6_g64(dst, arr, pad_cols: int | None = None):
     dst.write(high2.tobytes())
 
 
-def write_front(dst, t, io_inner_q8: bool = False):
-    w_inner = write_q8_g64 if io_inner_q8 else write_f16
+def write_front(dst, t, io_inner_q8: bool = False, blk4: bool = False):
+    w_q8 = lambda d, a: write_q8_g64(d, a, blk4=blk4)
+    w_inner = w_q8 if io_inner_q8 else write_f16
     # input_patch_embedding (inner output_layer optional Q8_G64; outer layers FP16)
     write_f16(dst, t.get_tensor('input_patch_embedding.hidden_layer.weight'))
     write_f32(dst, t.get_tensor('input_patch_embedding.hidden_layer.bias'))
@@ -137,33 +146,44 @@ def write_front(dst, t, io_inner_q8: bool = False):
     # text prefix (sentinel FP32, tags FP32, projector Q8_G64 + FP32 biases)
     write_f32(dst, t.get_tensor('text.sentinel.weight').reshape(-1))
     write_f32(dst, t.get_tensor('text.tags.weight'))
-    write_q8_g64(dst, t.get_tensor('text.projector.hidden_layer.weight'))
+    w_q8(dst, t.get_tensor('text.projector.hidden_layer.weight'))
     write_f32(dst, t.get_tensor('text.projector.hidden_layer.bias'))
-    write_q8_g64(dst, t.get_tensor('text.projector.output_layer.weight'))
+    w_q8(dst, t.get_tensor('text.projector.output_layer.weight'))
     write_f32(dst, t.get_tensor('text.projector.output_layer.bias'))
-    write_q8_g64(dst, t.get_tensor('text.projector.residual_layer.weight'))
+    w_q8(dst, t.get_tensor('text.projector.residual_layer.weight'))
     write_f32(dst, t.get_tensor('text.projector.residual_layer.bias'))
     # [REG] token = shared.weight[1]
     write_f32(dst, t.get_tensor('shared.weight')[1])
 
 
-def write_encoder_layer(dst, t, idx: int):
+def write_encoder_layer(dst, t, idx: int, blk4: bool = False):
+    w_q8 = lambda d, a: write_q8_g64(d, a, blk4=blk4)
     block = f'encoder.block.{idx}.layer'
-    # Time self-attention (Q8_G64 weights, FP32 norms & logn_gain)
+    # Time self-attention (Q8_G64 weights, FP32 norms & logn_gain; [K,V,Q] when blk4)
     write_f32(dst, t.get_tensor(f'{block}.0.layer_norm.weight'))
-    write_q8_g64(dst, t.get_tensor(f'{block}.0.self_attention.q.weight'))
-    write_q8_g64(dst, t.get_tensor(f'{block}.0.self_attention.k.weight'))
-    write_q8_g64(dst, t.get_tensor(f'{block}.0.self_attention.v.weight'))
-    write_q8_g64(dst, t.get_tensor(f'{block}.0.self_attention.o.weight'))
+    if blk4:
+        w_q8(dst, t.get_tensor(f'{block}.0.self_attention.k.weight'))
+        w_q8(dst, t.get_tensor(f'{block}.0.self_attention.v.weight'))
+        w_q8(dst, t.get_tensor(f'{block}.0.self_attention.q.weight'))
+    else:
+        w_q8(dst, t.get_tensor(f'{block}.0.self_attention.q.weight'))
+        w_q8(dst, t.get_tensor(f'{block}.0.self_attention.k.weight'))
+        w_q8(dst, t.get_tensor(f'{block}.0.self_attention.v.weight'))
+    w_q8(dst, t.get_tensor(f'{block}.0.self_attention.o.weight'))
     write_f32(dst, t.get_tensor(f'{block}.0.self_attention.q_norm.weight'))
     write_f32(dst, t.get_tensor(f'{block}.0.self_attention.k_norm.weight'))
     write_f32(dst, t.get_tensor(f'{block}.0.self_attention.logn_gain'))
-    # Group self-attention (full multi-row Q8_G64 + SeriesPhase FP32)
+    # Group self-attention (full multi-row Q8_G64 + SeriesPhase FP32; [K,V,Q] when blk4)
     write_f32(dst, t.get_tensor(f'{block}.1.layer_norm.weight'))
-    write_q8_g64(dst, t.get_tensor(f'{block}.1.self_attention.q.weight'))
-    write_q8_g64(dst, t.get_tensor(f'{block}.1.self_attention.k.weight'))
-    write_q8_g64(dst, t.get_tensor(f'{block}.1.self_attention.v.weight'))
-    write_q8_g64(dst, t.get_tensor(f'{block}.1.self_attention.o.weight'))
+    if blk4:
+        w_q8(dst, t.get_tensor(f'{block}.1.self_attention.k.weight'))
+        w_q8(dst, t.get_tensor(f'{block}.1.self_attention.v.weight'))
+        w_q8(dst, t.get_tensor(f'{block}.1.self_attention.q.weight'))
+    else:
+        w_q8(dst, t.get_tensor(f'{block}.1.self_attention.q.weight'))
+        w_q8(dst, t.get_tensor(f'{block}.1.self_attention.k.weight'))
+        w_q8(dst, t.get_tensor(f'{block}.1.self_attention.v.weight'))
+    w_q8(dst, t.get_tensor(f'{block}.1.self_attention.o.weight'))
     write_f32(dst, t.get_tensor(f'{block}.1.self_attention.q_norm.weight'))
     write_f32(dst, t.get_tensor(f'{block}.1.self_attention.k_norm.weight'))
     write_f32(dst, t.get_tensor(f'{block}.1.self_attention.logn_gain'))
@@ -173,13 +193,13 @@ def write_encoder_layer(dst, t, idx: int):
     wi = t.get_tensor(f'{block}.2.mlp.wi.weight')
     wo = t.get_tensor(f'{block}.2.mlp.wo.weight')
     order = np.argsort(np.max(np.abs(wo), axis=0))
-    write_q8_g64(dst, wi[order, :])
-    write_q8_g64(dst, wo[:, order])
+    w_q8(dst, wi[order, :])
+    w_q8(dst, wo[:, order])
 
 
-def write_back(dst, t, d_model: int, agg_q6: bool, io_inner_q8: bool = False):
+def write_back(dst, t, d_model: int, agg_q6: bool, io_inner_q8: bool = False, blk4: bool = False):
     qfn = write_q6_g64 if agg_q6 else write_q8_g64
-    w_inner = write_q8_g64 if io_inner_q8 else write_f16
+    w_inner = (lambda d, a: write_q8_g64(d, a, blk4=blk4)) if io_inner_q8 else write_f16
     pad_tok = d_model + 64  # D + 17 padded up to multiple of 64
     # encoder.final_layer_norm
     write_f32(dst, t.get_tensor('encoder.final_layer_norm.weight'))
@@ -242,12 +262,13 @@ def pack_variant(name: str):
             with safe_open(ckpt_dir / 'model.safetensors', framework='numpy') as t:
                 dst.write(b'C3EDGE01')
                 dst.write(np.asarray([v['id'], 0], dtype='<u4').tobytes())
+                blk4 = v['id'] == 1
                 if v['front']:
-                    write_front(dst, t, io_inner_q8=v['io_inner_q8'])
+                    write_front(dst, t, io_inner_q8=v['io_inner_q8'], blk4=blk4)
                 for layer_idx in v['layers']:
-                    write_encoder_layer(dst, t, layer_idx)
+                    write_encoder_layer(dst, t, layer_idx, blk4=blk4)
                 if v['back']:
-                    write_back(dst, t, v['d_model'], agg_q6=v['agg_q6'], io_inner_q8=v['io_inner_q8'])
+                    write_back(dst, t, v['d_model'], agg_q6=v['agg_q6'], io_inner_q8=v['io_inner_q8'], blk4=blk4)
             dst.close()
             digest = sha256_file(tmp)
             final = out_dir / f'{digest}.bin'
