@@ -1,6 +1,7 @@
 //! Specialized WebAssembly SIMD inference engine for Amazon Chronos-3
 //! (mini all-in-one & small 2-Worker sharded) and Chronos-2.
 #[cfg(any(feature = "c3-mini", feature = "c3-small-front", feature = "c3-small-back"))]
+#[deny(unsafe_op_in_unsafe_fn)]
 mod chronos3;
 #[cfg(any(feature = "c3-mini", feature = "c3-small-front", feature = "c3-small-back"))]
 pub use chronos3::*;
