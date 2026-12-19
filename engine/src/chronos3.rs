@@ -548,17 +548,15 @@ fn silu_inplace(x: &mut [f32]) {
 unsafe fn quant64_2u7(sp: *const f32, dp_hi: *mut u8, q_inv: v128) {
     let dp_lo = unsafe { dp_hi.add(64) };
     let bias = i16x8_splat(8192);
-    let zero16 = i16x8_splat(0);
-    let max14 = i16x8_splat(16383);
     let m127 = i16x8_splat(127);
     macro_rules! q16 {
         ($c:expr) => {{
             let a0 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(v128_load(sp.add($c).cast()), q_inv)));
             let b0 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(v128_load(sp.add($c + 4).cast()), q_inv)));
-            let u0 = i16x8_min(i16x8_max(i16x8_add(i16x8_narrow_i32x4(a0, b0), bias), zero16), max14);
+            let u0 = i16x8_add(i16x8_narrow_i32x4(a0, b0), bias);
             let a1 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(v128_load(sp.add($c + 8).cast()), q_inv)));
             let b1 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(v128_load(sp.add($c + 12).cast()), q_inv)));
-            let u1 = i16x8_min(i16x8_max(i16x8_add(i16x8_narrow_i32x4(a1, b1), bias), zero16), max14);
+            let u1 = i16x8_add(i16x8_narrow_i32x4(a1, b1), bias);
             v128_store(dp_hi.add($c).cast(), u8x16_narrow_i16x8(u16x8_shr(u0, 7), u16x8_shr(u1, 7)));
             v128_store(dp_lo.add($c).cast(), u8x16_narrow_i16x8(v128_and(u0, m127), v128_and(u1, m127)));
         }};
@@ -596,8 +594,8 @@ fn silu_prepare_qt<const N: usize>(x: &mut [f32], n: usize, qt: &mut QuantTile) 
                 let r1 = f32x4_div(v128_bitselect(f32x4_mul(v1, e1), v1, f32x4_lt(v1, zero)), f32x4_add(one, e1));
                 v128_store(rp.add(j).cast(), r0);
                 v128_store(rp.add(j + 4).cast(), r1);
-                m0 = f32x4_max(m0, f32x4_abs(r0));
-                m1 = f32x4_max(m1, f32x4_abs(r1));
+                m0 = f32x4_pmax(m0, f32x4_abs(r0));
+                m1 = f32x4_pmax(m1, f32x4_abs(r1));
 
                 let v2 = v128_load(rp.add(j + 8).cast());
                 let v3 = v128_load(rp.add(j + 12).cast());
@@ -607,11 +605,11 @@ fn silu_prepare_qt<const N: usize>(x: &mut [f32], n: usize, qt: &mut QuantTile) 
                 let r3 = f32x4_div(v128_bitselect(f32x4_mul(v3, e3), v3, f32x4_lt(v3, zero)), f32x4_add(one, e3));
                 v128_store(rp.add(j + 8).cast(), r2);
                 v128_store(rp.add(j + 12).cast(), r3);
-                m2 = f32x4_max(m2, f32x4_abs(r2));
-                m3 = f32x4_max(m3, f32x4_abs(r3));
+                m2 = f32x4_pmax(m2, f32x4_abs(r2));
+                m3 = f32x4_pmax(m3, f32x4_abs(r3));
                 j += 16;
             }
-            let mv = f32x4_max(f32x4_max(m0, m1), f32x4_max(m2, m3));
+            let mv = f32x4_pmax(f32x4_pmax(m0, m1), f32x4_pmax(m2, m3));
             let max_abs = f32x4_extract_lane::<0>(mv)
                 .max(f32x4_extract_lane::<1>(mv))
                 .max(f32x4_extract_lane::<2>(mv))
@@ -886,12 +884,12 @@ fn rms_norm_prepare_qt_i16<const N: usize>(w: &[u8], norm_off: usize, x: &[f32],
                 v128_store(rp.add(j + 4).cast(), y1);
                 v128_store(rp.add(j + 8).cast(), y2);
                 v128_store(rp.add(j + 12).cast(), y3);
-                m0 = f32x4_max(m0, f32x4_abs(y0));
-                m1 = f32x4_max(m1, f32x4_abs(y1));
-                m2 = f32x4_max(m2, f32x4_abs(y2));
-                m3 = f32x4_max(m3, f32x4_abs(y3));
+                m0 = f32x4_pmax(m0, f32x4_abs(y0));
+                m1 = f32x4_pmax(m1, f32x4_abs(y1));
+                m2 = f32x4_pmax(m2, f32x4_abs(y2));
+                m3 = f32x4_pmax(m3, f32x4_abs(y3));
             }
-            let mv = f32x4_max(f32x4_max(m0, m1), f32x4_max(m2, m3));
+            let mv = f32x4_pmax(f32x4_pmax(m0, m1), f32x4_pmax(m2, m3));
             let max_abs = f32x4_extract_lane::<0>(mv)
                 .max(f32x4_extract_lane::<1>(mv))
                 .max(f32x4_extract_lane::<2>(mv))
@@ -950,12 +948,12 @@ fn rms_norm_prepare_qt_at<const N: usize>(w: &[u8], norm_off: usize, x: &[f32], 
                 v128_store(rp.add(j + 4).cast(), y1);
                 v128_store(rp.add(j + 8).cast(), y2);
                 v128_store(rp.add(j + 12).cast(), y3);
-                m0 = f32x4_max(m0, f32x4_abs(y0));
-                m1 = f32x4_max(m1, f32x4_abs(y1));
-                m2 = f32x4_max(m2, f32x4_abs(y2));
-                m3 = f32x4_max(m3, f32x4_abs(y3));
+                m0 = f32x4_pmax(m0, f32x4_abs(y0));
+                m1 = f32x4_pmax(m1, f32x4_abs(y1));
+                m2 = f32x4_pmax(m2, f32x4_abs(y2));
+                m3 = f32x4_pmax(m3, f32x4_abs(y3));
             }
-            let mv = f32x4_max(f32x4_max(m0, m1), f32x4_max(m2, m3));
+            let mv = f32x4_pmax(f32x4_pmax(m0, m1), f32x4_pmax(m2, m3));
             let max_abs = f32x4_extract_lane::<0>(mv)
                 .max(f32x4_extract_lane::<1>(mv))
                 .max(f32x4_extract_lane::<2>(mv))
@@ -1058,12 +1056,12 @@ impl QuantTile {
             unsafe {
                 let rp = x.as_ptr().add(t * in_dim);
                 for j in (0..in_dim).step_by(16) {
-                    m0 = f32x4_max(m0, f32x4_abs(v128_load(rp.add(j).cast())));
-                    m1 = f32x4_max(m1, f32x4_abs(v128_load(rp.add(j + 4).cast())));
-                    m2 = f32x4_max(m2, f32x4_abs(v128_load(rp.add(j + 8).cast())));
-                    m3 = f32x4_max(m3, f32x4_abs(v128_load(rp.add(j + 12).cast())));
+                    m0 = f32x4_pmax(m0, f32x4_abs(v128_load(rp.add(j).cast())));
+                    m1 = f32x4_pmax(m1, f32x4_abs(v128_load(rp.add(j + 4).cast())));
+                    m2 = f32x4_pmax(m2, f32x4_abs(v128_load(rp.add(j + 8).cast())));
+                    m3 = f32x4_pmax(m3, f32x4_abs(v128_load(rp.add(j + 12).cast())));
                 }
-                let mv = f32x4_max(f32x4_max(m0, m1), f32x4_max(m2, m3));
+                let mv = f32x4_pmax(f32x4_pmax(m0, m1), f32x4_pmax(m2, m3));
                 let max_abs = f32x4_extract_lane::<0>(mv)
                     .max(f32x4_extract_lane::<1>(mv))
                     .max(f32x4_extract_lane::<2>(mv))
@@ -1108,12 +1106,12 @@ impl QuantTile {
             unsafe {
                 let rp = x.as_ptr().add(t * in_dim);
                 for j in (0..in_dim).step_by(16) {
-                    m0 = f32x4_max(m0, f32x4_abs(v128_load(rp.add(j).cast())));
-                    m1 = f32x4_max(m1, f32x4_abs(v128_load(rp.add(j + 4).cast())));
-                    m2 = f32x4_max(m2, f32x4_abs(v128_load(rp.add(j + 8).cast())));
-                    m3 = f32x4_max(m3, f32x4_abs(v128_load(rp.add(j + 12).cast())));
+                    m0 = f32x4_pmax(m0, f32x4_abs(v128_load(rp.add(j).cast())));
+                    m1 = f32x4_pmax(m1, f32x4_abs(v128_load(rp.add(j + 4).cast())));
+                    m2 = f32x4_pmax(m2, f32x4_abs(v128_load(rp.add(j + 8).cast())));
+                    m3 = f32x4_pmax(m3, f32x4_abs(v128_load(rp.add(j + 12).cast())));
                 }
-                let mv = f32x4_max(f32x4_max(m0, m1), f32x4_max(m2, m3));
+                let mv = f32x4_pmax(f32x4_pmax(m0, m1), f32x4_pmax(m2, m3));
                 let max_abs = f32x4_extract_lane::<0>(mv)
                     .max(f32x4_extract_lane::<1>(mv))
                     .max(f32x4_extract_lane::<2>(mv))
@@ -1144,13 +1142,13 @@ impl QuantTile {
                 for h in 0..HEADS {
                     let rp = tok_base.add(h * head_stride);
                     for j in (0..HEAD_DIM).step_by(16) {
-                        m0 = f32x4_max(m0, f32x4_abs(v128_load(rp.add(j).cast())));
-                        m1 = f32x4_max(m1, f32x4_abs(v128_load(rp.add(j + 4).cast())));
-                        m2 = f32x4_max(m2, f32x4_abs(v128_load(rp.add(j + 8).cast())));
-                        m3 = f32x4_max(m3, f32x4_abs(v128_load(rp.add(j + 12).cast())));
+                        m0 = f32x4_pmax(m0, f32x4_abs(v128_load(rp.add(j).cast())));
+                        m1 = f32x4_pmax(m1, f32x4_abs(v128_load(rp.add(j + 4).cast())));
+                        m2 = f32x4_pmax(m2, f32x4_abs(v128_load(rp.add(j + 8).cast())));
+                        m3 = f32x4_pmax(m3, f32x4_abs(v128_load(rp.add(j + 12).cast())));
                     }
                 }
-                let mv = f32x4_max(f32x4_max(m0, m1), f32x4_max(m2, m3));
+                let mv = f32x4_pmax(f32x4_pmax(m0, m1), f32x4_pmax(m2, m3));
                 let max_abs = f32x4_extract_lane::<0>(mv)
                     .max(f32x4_extract_lane::<1>(mv))
                     .max(f32x4_extract_lane::<2>(mv))
