@@ -13,7 +13,7 @@
 
 #![allow(dead_code)]
 
-use std::{arch::wasm32::*, cell::UnsafeCell};
+use std::{arch::wasm32::*, cell::RefCell};
 
 #[cfg(feature = "c3-mini")]
 mod cfg {
@@ -508,7 +508,7 @@ fn softplus_x4(x: v128) -> v128 {
 
 #[inline(never)]
 fn add_bias_silu_inplace(x: &mut [f32], n_tokens: usize, out_dim: usize, w: &[u8], b_off: usize) {
-    debug_assert!(out_dim % 8 == 0 && x.len() >= n_tokens * out_dim);
+    assert!(out_dim % 8 == 0 && x.len() >= n_tokens * out_dim);
     let bp = w[b_off..b_off + out_dim * 4].as_ptr();
     let zero = f32x4_splat(0.0);
     let one = f32x4_splat(1.0);
@@ -597,7 +597,7 @@ unsafe fn quant64_2u7(sp: *const f32, dp_hi: *mut u8, q_inv: v128) {
 #[inline(never)]
 fn silu_prepare_qt<const N: usize>(x: &mut [f32], n: usize, qt: &mut QuantTile) {
     const { assert!(N % 64 == 0 && N <= FF) };
-    debug_assert!(n <= TILE && x.len() >= n * N);
+    assert!(n <= TILE && x.len() >= n * N);
     let ng = N >> 6;
     let zero = f32x4_splat(0.0);
     let one = f32x4_splat(1.0);
@@ -885,7 +885,7 @@ fn rms_norm_rows<const N: usize>(w: &[u8], norm_off: usize, x: &[f32], n_rows: u
 #[inline(never)]
 fn rms_norm_prepare_qt_i16<const N: usize>(w: &[u8], norm_off: usize, x: &[f32], n: usize, qt: &mut QuantTile) {
     const { assert!(N % 64 == 0 && N <= FF) };
-    debug_assert!(n <= TILE && x.len() >= n * N);
+    assert!(n <= TILE && x.len() >= n * N);
     let ng = N >> 6;
     let gp = w[norm_off..norm_off + N * 4].as_ptr();
     let mut row_buf = [0.0f32; N];
@@ -949,7 +949,7 @@ fn rms_norm_prepare_qt_i16<const N: usize>(w: &[u8], norm_off: usize, x: &[f32],
 #[inline(always)]
 fn rms_norm_prepare_qt_at<const N: usize>(w: &[u8], norm_off: usize, x: &[f32], n: usize, t_off: usize, qt: &mut QuantTile) {
     const { assert!(N % 64 == 0 && N <= FF) };
-    debug_assert!(t_off + n <= TILE && x.len() >= n * N);
+    assert!(t_off + n <= TILE && x.len() >= n * N);
     let ng = N >> 6;
     let gp = w[norm_off..norm_off + N * 4].as_ptr();
     let mut row_buf = [0.0f32; N];
@@ -1025,7 +1025,7 @@ fn rms_norm_rope_head_copy(
     scale_mult: f32,
 ) {
     let half = HEAD_DIM / 2;
-    debug_assert!(src_head.len() >= HEAD_DIM && dst_head.len() >= HEAD_DIM && cos_h.len() >= half && sin_h.len() >= half);
+    assert!(src_head.len() >= HEAD_DIM && dst_head.len() >= HEAD_DIM && cos_h.len() >= half && sin_h.len() >= half);
     let gp = w[norm_off..norm_off + HEAD_DIM * 4].as_ptr();
     let sp = src_head.as_ptr();
     let dp = dst_head.as_mut_ptr();
@@ -1070,7 +1070,7 @@ impl QuantTile {
 
     #[inline(never)]
     fn prepare(&mut self, in_dim: usize, x: &[f32], n: usize) {
-        debug_assert!(in_dim % 64 == 0 && in_dim <= FF && n <= TILE && x.len() >= n * in_dim);
+        assert!(in_dim % 64 == 0 && in_dim <= FF && n <= TILE && x.len() >= n * in_dim);
         let ng = in_dim >> 6;
         for t in 0..n {
             let mut m0 = f32x4_splat(0.0);
@@ -1120,7 +1120,7 @@ impl QuantTile {
     #[cfg(feature = "c3-mini")]
     #[inline(never)]
     fn prepare_u7(&mut self, in_dim: usize, x: &[f32], n: usize) {
-        debug_assert!(in_dim % 64 == 0 && in_dim <= FF && n <= TILE && x.len() >= n * in_dim);
+        assert!(in_dim % 64 == 0 && in_dim <= FF && n <= TILE && x.len() >= n * in_dim);
         let ng = in_dim >> 6;
         for t in 0..n {
             let mut m0 = f32x4_splat(0.0);
@@ -1154,7 +1154,7 @@ impl QuantTile {
     #[cfg(feature = "c3-mini")]
     #[inline(never)]
     fn prepare_hm(&mut self, n_out: usize, q_hm: &[f32], qi_base: usize, ch: usize) {
-        debug_assert!(ch <= TILE && qi_base + ch <= n_out && q_hm.len() >= HEADS * n_out * HEAD_DIM);
+        assert!(ch <= TILE && qi_base + ch <= n_out && q_hm.len() >= HEADS * n_out * HEAD_DIM);
         let head_stride = n_out * HEAD_DIM;
         for t in 0..ch {
             let mut m0 = f32x4_splat(0.0);
@@ -1191,7 +1191,7 @@ impl QuantTile {
     #[cfg(feature = "c3-mini")]
     #[inline(never)]
     fn prepare_hm_paired(&mut self, n_out: usize, q_hm: &[f32], qi_base: usize, ch: usize) {
-        debug_assert!(2 * ch <= TILE && qi_base + ch <= n_out && q_hm.len() >= 2 * HEADS * n_out * HEAD_DIM);
+        assert!(2 * ch <= TILE && qi_base + ch <= n_out && q_hm.len() >= 2 * HEADS * n_out * HEAD_DIM);
         let head_stride = n_out * HEAD_DIM;
         for b in 0..2usize {
             let h_off = b * HEADS * head_stride;
@@ -1244,8 +1244,8 @@ fn fp16_mat_bias(
     add: bool,
 ) {
     let row_bytes = in_dim * 2;
-    debug_assert!(w.len() >= w_off + out_dim * row_bytes && w.len() >= b_off + out_dim * 4);
-    debug_assert!(x.len() >= n * in_dim && y.len() >= n * out_dim);
+    assert!(w.len() >= w_off + out_dim * row_bytes && w.len() >= b_off + out_dim * 4);
+    assert!(x.len() >= n * in_dim && y.len() >= n * out_dim);
     let w_base = unsafe { w.as_ptr().add(w_off) };
     let b_base = unsafe { w.as_ptr().add(b_off) };
     if in_dim % 16 == 0 {
@@ -1446,7 +1446,7 @@ const FP32_4OUT_TOTAL: usize = FP32_OUT_RES + OUT_WIDTH * D;
 
 #[cfg(feature = "c3-mini")]
 fn pack_fp16_to_fp32_4out(w: &[u8], w_off: usize, out_dim: usize, in_dim: usize, dst: &mut [f32]) {
-    debug_assert!(out_dim % 4 == 0 && in_dim % 4 == 0);
+    assert!(out_dim % 4 == 0 && in_dim % 4 == 0);
     let src_ptr = w[w_off..w_off + out_dim * in_dim * 2].as_ptr();
     let dst_ptr = dst.as_mut_ptr();
     let row_bytes = in_dim * 2;
@@ -1492,7 +1492,7 @@ fn f32_mat_bias_4out<const IN: usize>(
     add: bool,
 ) {
     const { assert!(IN % 4 == 0); }
-    debug_assert!(out_dim % 4 == 0 && x.len() >= n * IN && y.len() >= n * out_dim);
+    assert!(out_dim % 4 == 0 && x.len() >= n * IN && y.len() >= n * out_dim);
     let ng4 = out_dim >> 2;
     if ng4 == 0 || n == 0 {
         return;
@@ -1797,7 +1797,7 @@ fn q8_blk4_mat<const IN: usize>(
     y: &mut [f32],
 ) {
     const { assert!(IN % 64 == 0) };
-    debug_assert!(out_dim % 4 == 0 && n <= TILE && y.len() >= n * out_dim);
+    assert!(out_dim % 4 == 0 && n <= TILE && y.len() >= n * out_dim);
     let ng = IN / 64;
     let blk_bytes = ng * 264;
     let nb = out_dim >> 2;
@@ -2174,12 +2174,12 @@ fn q6_mat_prepared(
     n: usize,
     y: &mut [f32],
 ) {
-    debug_assert!(in_dim % 64 == 0 && y.len() >= n * out_dim);
+    assert!(in_dim % 64 == 0 && y.len() >= n * out_dim);
     let ng = in_dim >> 6;
     let scales_bytes = out_dim * ng * 2;
     let low4_bytes = out_dim * (in_dim >> 1);
     let _high2_bytes = out_dim * (in_dim >> 2);
-    debug_assert!(w.len() >= mat_off + scales_bytes + low4_bytes + _high2_bytes);
+    assert!(w.len() >= mat_off + scales_bytes + low4_bytes + _high2_bytes);
     let s_base = unsafe { w.as_ptr().add(mat_off) };
     let l_base = unsafe { s_base.add(scales_bytes) };
     let h_base = unsafe { l_base.add(low4_bytes) };
@@ -2520,7 +2520,7 @@ fn make_pair_speeds() -> [f32; HEAD_DIM / 2] {
 #[inline(always)]
 fn apply_rope_vecs(head: &mut [f32], cos_h: &[f32], sin_h: &[f32]) {
     let half = HEAD_DIM / 2;
-    debug_assert!(head.len() >= HEAD_DIM && cos_h.len() >= half && sin_h.len() >= half);
+    assert!(head.len() >= HEAD_DIM && cos_h.len() >= half && sin_h.len() >= half);
     unsafe {
         let hp = head.as_mut_ptr();
         let cp = cos_h.as_ptr();
@@ -2793,8 +2793,7 @@ fn softmax_and_accum_v_2q(
     assert!(n_active <= MAX_TOKENS && scores0.len() >= n_active && scores1.len() >= n_active);
     let mut nz_e0 = [const { std::mem::MaybeUninit::<f32>::uninit() }; MAX_TOKENS + 4];
     let mut nz_e1 = [const { std::mem::MaybeUninit::<f32>::uninit() }; MAX_TOKENS + 4];
-    let mut nz_vp = [const { std::mem::MaybeUninit::<u32>::uninit() }; MAX_TOKENS + 4];
-    let v_base_u32 = v_base as usize as u32;
+    let mut nz_vo = [const { std::mem::MaybeUninit::<u32>::uninit() }; MAX_TOKENS + 4];
     let vmax0 = f32x4_splat(max_s0);
     let vmax1 = f32x4_splat(max_s1);
     let zero = f32x4_splat(0.0);
@@ -2807,7 +2806,7 @@ fn softmax_and_accum_v_2q(
         let sp1 = scores1.as_ptr();
         let ep0 = nz_e0.as_mut_ptr().cast::<f32>();
         let ep1 = nz_e1.as_mut_ptr().cast::<f32>();
-        let vp = nz_vp.as_mut_ptr().cast::<u32>();
+        let vo = nz_vo.as_mut_ptr().cast::<u32>();
         let offs = u32x4(0, 256, 512, 768);
         for k in (0..n4).step_by(4) {
             let e0 = fast_exp_neg_x4(f32x4_sub(v128_load(sp0.add(k).cast()), vmax0));
@@ -2815,36 +2814,36 @@ fn softmax_and_accum_v_2q(
             sum_v0 = f32x4_add(sum_v0, e0);
             sum_v1 = f32x4_add(sum_v1, e1);
             let m = i32x4_bitmask(f32x4_gt(f32x4_pmax(e0, e1), zero)) as u32;
-            let base_va = v_base_u32.wrapping_add((k as u32) << 8);
+            let base_vo = (k as u32) << 8;
             if m == 15 {
-                let va = i32x4_add(u32x4_splat(base_va), offs);
+                let va = i32x4_add(u32x4_splat(base_vo), offs);
                 v128_store(ep0.add(nnz).cast(), e0);
                 v128_store(ep1.add(nnz).cast(), e1);
-                v128_store(vp.add(nnz).cast(), va);
+                v128_store(vo.add(nnz).cast(), va);
                 nnz += 4;
             } else if m != 0 {
                 if (m & 1) != 0 {
                     *ep0.add(nnz) = f32x4_extract_lane::<0>(e0);
                     *ep1.add(nnz) = f32x4_extract_lane::<0>(e1);
-                    *vp.add(nnz) = base_va;
+                    *vo.add(nnz) = base_vo;
                     nnz += 1;
                 }
                 if (m & 2) != 0 {
                     *ep0.add(nnz) = f32x4_extract_lane::<1>(e0);
                     *ep1.add(nnz) = f32x4_extract_lane::<1>(e1);
-                    *vp.add(nnz) = base_va.wrapping_add(256);
+                    *vo.add(nnz) = base_vo + 256;
                     nnz += 1;
                 }
                 if (m & 4) != 0 {
                     *ep0.add(nnz) = f32x4_extract_lane::<2>(e0);
                     *ep1.add(nnz) = f32x4_extract_lane::<2>(e1);
-                    *vp.add(nnz) = base_va.wrapping_add(512);
+                    *vo.add(nnz) = base_vo + 512;
                     nnz += 1;
                 }
                 if (m & 8) != 0 {
                     *ep0.add(nnz) = f32x4_extract_lane::<3>(e0);
                     *ep1.add(nnz) = f32x4_extract_lane::<3>(e1);
-                    *vp.add(nnz) = base_va.wrapping_add(768);
+                    *vo.add(nnz) = base_vo + 768;
                     nnz += 1;
                 }
             }
@@ -2859,7 +2858,7 @@ fn softmax_and_accum_v_2q(
         let sp1 = scores1.as_ptr();
         let ep0 = nz_e0.as_mut_ptr().cast::<f32>();
         let ep1 = nz_e1.as_mut_ptr().cast::<f32>();
-        let vp = nz_vp.as_mut_ptr().cast::<u32>();
+        let vo = nz_vo.as_mut_ptr().cast::<u32>();
         for k in n4..n_active {
             let e0 = (*sp0.add(k) - max_s0).exp();
             let e1 = (*sp1.add(k) - max_s1).exp();
@@ -2868,7 +2867,7 @@ fn softmax_and_accum_v_2q(
             if e0 > 0.0 || e1 > 0.0 {
                 *ep0.add(nnz) = e0;
                 *ep1.add(nnz) = e1;
-                *vp.add(nnz) = v_base_u32.wrapping_add((k as u32) << 8);
+                *vo.add(nnz) = (k as u32) << 8;
                 nnz += 1;
             }
         }
@@ -2887,9 +2886,10 @@ fn softmax_and_accum_v_2q(
     unsafe {
         let ep0 = nz_e0.as_ptr().cast::<f32>();
         let ep1 = nz_e1.as_ptr().cast::<f32>();
-        let vp = nz_vp.as_ptr().cast::<u32>();
+        let vo = nz_vo.as_ptr().cast::<u32>();
         for qtr in 0..4 {
             let off = qtr * 16;
+            let v_qtr = v_base.add(off);
             let mut a0 = zero;
             let mut a1 = zero;
             let mut a2 = zero;
@@ -2904,8 +2904,8 @@ fn softmax_and_accum_v_2q(
                 let p10 = f32x4_splat(*ep1.add(i));
                 let p01 = f32x4_splat(*ep0.add(i + 1));
                 let p11 = f32x4_splat(*ep1.add(i + 1));
-                let vk0 = ((*vp.add(i) as usize) as *const f32).add(off);
-                let vk1 = ((*vp.add(i + 1) as usize) as *const f32).add(off);
+                let vk0 = v_qtr.byte_add(*vo.add(i) as usize);
+                let vk1 = v_qtr.byte_add(*vo.add(i + 1) as usize);
                 let v3_0 = v128_load(vk0.add(12).cast());
                 a3 = f32x4_relaxed_madd(p00, v3_0, a3);
                 b3 = f32x4_relaxed_madd(p10, v3_0, b3);
@@ -2935,7 +2935,7 @@ fn softmax_and_accum_v_2q(
             if i < nnz {
                 let p00 = f32x4_splat(*ep0.add(i));
                 let p10 = f32x4_splat(*ep1.add(i));
-                let vk0 = ((*vp.add(i) as usize) as *const f32).add(off);
+                let vk0 = v_qtr.byte_add(*vo.add(i) as usize);
                 let v3_0 = v128_load(vk0.add(12).cast());
                 a3 = f32x4_relaxed_madd(p00, v3_0, a3);
                 b3 = f32x4_relaxed_madd(p10, v3_0, b3);
@@ -2966,8 +2966,7 @@ fn softmax_and_accum_v_2q(
 fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: *const f32, dst: *mut f32) {
     assert!(n_active <= MAX_TOKENS && scores.len() >= n_active);
     let mut nz_e = [const { std::mem::MaybeUninit::<f32>::uninit() }; MAX_TOKENS + 4];
-    let mut nz_vp = [const { std::mem::MaybeUninit::<u32>::uninit() }; MAX_TOKENS + 4];
-    let v_base_u32 = v_base as usize as u32;
+    let mut nz_vo = [const { std::mem::MaybeUninit::<u32>::uninit() }; MAX_TOKENS + 4];
     let vmax = f32x4_splat(max_s);
     let zero = f32x4_splat(0.0);
     let mut sum_v = zero;
@@ -2976,38 +2975,38 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
     unsafe {
         let sp = scores.as_ptr();
         let ep = nz_e.as_mut_ptr().cast::<f32>();
-        let vp = nz_vp.as_mut_ptr().cast::<u32>();
+        let vo = nz_vo.as_mut_ptr().cast::<u32>();
         let offs = u32x4(0, 256, 512, 768);
         for k in (0..n4).step_by(4) {
             let s = f32x4_sub(v128_load(sp.add(k).cast()), vmax);
             let e = fast_exp_neg_x4(s);
             sum_v = f32x4_add(sum_v, e);
             let m = i32x4_bitmask(f32x4_gt(e, zero)) as u32;
-            let base_va = v_base_u32.wrapping_add((k as u32) << 8);
+            let base_vo = (k as u32) << 8;
             if m == 15 {
-                let va = i32x4_add(u32x4_splat(base_va), offs);
+                let va = i32x4_add(u32x4_splat(base_vo), offs);
                 v128_store(ep.add(nnz).cast(), e);
-                v128_store(vp.add(nnz).cast(), va);
+                v128_store(vo.add(nnz).cast(), va);
                 nnz += 4;
             } else if m != 0 {
                 if (m & 1) != 0 {
                     *ep.add(nnz) = f32x4_extract_lane::<0>(e);
-                    *vp.add(nnz) = base_va;
+                    *vo.add(nnz) = base_vo;
                     nnz += 1;
                 }
                 if (m & 2) != 0 {
                     *ep.add(nnz) = f32x4_extract_lane::<1>(e);
-                    *vp.add(nnz) = base_va.wrapping_add(256);
+                    *vo.add(nnz) = base_vo + 256;
                     nnz += 1;
                 }
                 if (m & 4) != 0 {
                     *ep.add(nnz) = f32x4_extract_lane::<2>(e);
-                    *vp.add(nnz) = base_va.wrapping_add(512);
+                    *vo.add(nnz) = base_vo + 512;
                     nnz += 1;
                 }
                 if (m & 8) != 0 {
                     *ep.add(nnz) = f32x4_extract_lane::<3>(e);
-                    *vp.add(nnz) = base_va.wrapping_add(768);
+                    *vo.add(nnz) = base_vo + 768;
                     nnz += 1;
                 }
             }
@@ -3018,13 +3017,13 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
     unsafe {
         let sp = scores.as_ptr();
         let ep = nz_e.as_mut_ptr().cast::<f32>();
-        let vp = nz_vp.as_mut_ptr().cast::<u32>();
+        let vo = nz_vo.as_mut_ptr().cast::<u32>();
         for k in n4..n_active {
             let e = (*sp.add(k) - max_s).exp();
             sum += e;
             if e > 0.0 {
                 *ep.add(nnz) = e;
-                *vp.add(nnz) = v_base_u32.wrapping_add((k as u32) << 8);
+                *vo.add(nnz) = (k as u32) << 8;
                 nnz += 1;
             }
         }
@@ -3057,7 +3056,8 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
     let mut hi7 = zero;
     unsafe {
         let ep = nz_e.as_ptr().cast::<f32>();
-        let vp = nz_vp.as_ptr().cast::<u32>();
+        let vo = nz_vo.as_ptr().cast::<u32>();
+        let v_hi = v_base.add(32);
         let mut k0 = 0;
         while k0 < nnz {
             let k1 = (k0 + 64).min(nnz);
@@ -3065,8 +3065,8 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
             while i + 2 <= k1 {
                 let p0 = f32x4_splat(*ep.add(i));
                 let p1 = f32x4_splat(*ep.add(i + 1));
-                let vk0 = (*vp.add(i) as usize) as *const f32;
-                let vk1 = (*vp.add(i + 1) as usize) as *const f32;
+                let vk0 = v_base.byte_add(*vo.add(i) as usize);
+                let vk1 = v_base.byte_add(*vo.add(i + 1) as usize);
                 lo7 = f32x4_relaxed_madd(p0, v128_load(vk0.add(28).cast()), lo7);
                 lo7 = f32x4_relaxed_madd(p1, v128_load(vk1.add(28).cast()), lo7);
                 lo6 = f32x4_relaxed_madd(p0, v128_load(vk0.add(24).cast()), lo6);
@@ -3087,7 +3087,7 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
             }
             if i < k1 {
                 let p0 = f32x4_splat(*ep.add(i));
-                let vk0 = (*vp.add(i) as usize) as *const f32;
+                let vk0 = v_base.byte_add(*vo.add(i) as usize);
                 lo7 = f32x4_relaxed_madd(p0, v128_load(vk0.add(28).cast()), lo7);
                 lo6 = f32x4_relaxed_madd(p0, v128_load(vk0.add(24).cast()), lo6);
                 lo5 = f32x4_relaxed_madd(p0, v128_load(vk0.add(20).cast()), lo5);
@@ -3101,8 +3101,8 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
             while i + 2 <= k1 {
                 let p0 = f32x4_splat(*ep.add(i));
                 let p1 = f32x4_splat(*ep.add(i + 1));
-                let vk0 = ((*vp.add(i) as usize) as *const f32).add(32);
-                let vk1 = ((*vp.add(i + 1) as usize) as *const f32).add(32);
+                let vk0 = v_hi.byte_add(*vo.add(i) as usize);
+                let vk1 = v_hi.byte_add(*vo.add(i + 1) as usize);
                 hi7 = f32x4_relaxed_madd(p0, v128_load(vk0.add(28).cast()), hi7);
                 hi7 = f32x4_relaxed_madd(p1, v128_load(vk1.add(28).cast()), hi7);
                 hi6 = f32x4_relaxed_madd(p0, v128_load(vk0.add(24).cast()), hi6);
@@ -3123,7 +3123,7 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
             }
             if i < k1 {
                 let p0 = f32x4_splat(*ep.add(i));
-                let vk0 = ((*vp.add(i) as usize) as *const f32).add(32);
+                let vk0 = v_hi.byte_add(*vo.add(i) as usize);
                 hi7 = f32x4_relaxed_madd(p0, v128_load(vk0.add(28).cast()), hi7);
                 hi6 = f32x4_relaxed_madd(p0, v128_load(vk0.add(24).cast()), hi6);
                 hi5 = f32x4_relaxed_madd(p0, v128_load(vk0.add(20).cast()), hi5);
@@ -5190,7 +5190,7 @@ fn run_front_stage_tta_batched(
 
     // Batched FrameToken projection over all 2 * n_rows tokens (2 * n_rows <= 32 <= TILE)
     let n_frame = 2 * n_rows;
-    let f_in_flat = unsafe { core::slice::from_raw_parts(f_in_all.as_ptr() as *const f32, n_frame * FRAME_IN) };
+    let f_in_flat = f_in_all[..n_frame].as_flattened();
     fp16_mat_bias(w, OFF_FRAME_HID_W, OFF_FRAME_HID_B, FRAME_IN, FF, f_in_flat, n_frame, &mut s.ff_hid[..n_frame * FF], false);
     silu_prepare_qt::<FF>(&mut s.ff_hid[..n_frame * FF], n_frame, &mut s.qt);
     q8_blk4_mat::<FF>(w, OFF_FRAME_OUT_W, q8_sum_w, SW_FRAME_OUT, D, &s.qt, n_frame, &mut s.tmp[..n_frame * D]);
@@ -6155,15 +6155,14 @@ struct State {
     q8_sum_w: Vec<i16>,
 }
 
-struct SyncCell(UnsafeCell<*mut State>);
-unsafe impl Sync for SyncCell {}
-
-static STATE: SyncCell = SyncCell(UnsafeCell::new(std::ptr::null_mut()));
+thread_local! {
+    static STATE: RefCell<Option<Box<State>>> = const { RefCell::new(None) };
+}
 
 #[cold]
 #[inline(never)]
-fn init_state() -> *mut State {
-    Box::into_raw(Box::new(State {
+fn init_state() -> Box<State> {
+    Box::new(State {
         weights: Vec::new(),
         ready: false,
         scratch: Scratch::new(),
@@ -6190,20 +6189,15 @@ fn init_state() -> *mut State {
         fp32_4out_buf: Vec::new(),
         #[cfg(feature = "c3-mini")]
         q8_sum_w: Vec::new(),
-    }))
+    })
 }
 
 #[inline(always)]
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    unsafe {
-        let cell = STATE.0.get();
-        let mut ptr = *cell;
-        if ptr.is_null() {
-            ptr = init_state();
-            *cell = ptr;
-        }
-        f(&mut *ptr)
-    }
+    STATE.with_borrow_mut(|slot| {
+        let s = slot.get_or_insert_with(init_state);
+        f(s)
+    })
 }
 
 #[unsafe(no_mangle)]
