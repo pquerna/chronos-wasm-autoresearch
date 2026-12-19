@@ -477,11 +477,10 @@ fn fast_exp_neg_x4(x: v128) -> v128 {
         f32x4_splat(2.121_944_4e-4),
         f32x4_relaxed_madd(n_f, f32x4_splat(-0.693_359_375), clamped),
     );
-    let mut p = f32x4_splat(1.987_569_1e-4);
-    p = f32x4_relaxed_madd(p, r, f32x4_splat(1.398_199_95e-3));
-    p = f32x4_relaxed_madd(p, r, f32x4_splat(8.333_452e-3));
-    p = f32x4_relaxed_madd(p, r, f32x4_splat(4.166_579_6e-2));
-    p = f32x4_relaxed_madd(p, r, f32x4_splat(1.666_666_6e-1));
+    let mut p = f32x4_splat(1.388_888_9e-3);
+    p = f32x4_relaxed_madd(p, r, f32x4_splat(8.333_334e-3));
+    p = f32x4_relaxed_madd(p, r, f32x4_splat(4.166_666_8e-2));
+    p = f32x4_relaxed_madd(p, r, f32x4_splat(1.666_666_7e-1));
     p = f32x4_relaxed_madd(p, r, f32x4_splat(5.0e-1));
     p = f32x4_relaxed_madd(p, r, f32x4_splat(1.0));
     p = f32x4_relaxed_madd(p, r, f32x4_splat(1.0));
@@ -505,6 +504,31 @@ fn softplus_x4(x: v128) -> v128 {
     p = f32x4_relaxed_madd(p, z2, f32x4_splat(1.0));
     let ln1p_u = f32x4_mul(f32x4_mul(f32x4_splat(2.0), z), p);
     f32x4_add(f32x4_pmax(x, zero), ln1p_u)
+}
+
+#[inline(never)]
+fn add_bias_silu_inplace(x: &mut [f32], n_tokens: usize, out_dim: usize, w: &[u8], b_off: usize) {
+    debug_assert!(out_dim % 8 == 0 && x.len() >= n_tokens * out_dim);
+    let bp = w[b_off..b_off + out_dim * 4].as_ptr();
+    let zero = f32x4_splat(0.0);
+    let one = f32x4_splat(1.0);
+    for t in 0..n_tokens {
+        unsafe {
+            let xp = x.as_mut_ptr().add(t * out_dim);
+            let mut i = 0;
+            while i + 8 <= out_dim {
+                let v0 = f32x4_add(v128_load(xp.add(i).cast()), v128_load(bp.add(i * 4).cast()));
+                let v1 = f32x4_add(v128_load(xp.add(i + 4).cast()), v128_load(bp.add((i + 4) * 4).cast()));
+                let e0 = fast_exp_neg_x4(f32x4_neg(f32x4_abs(v0)));
+                let e1 = fast_exp_neg_x4(f32x4_neg(f32x4_abs(v1)));
+                let num0 = v128_bitselect(f32x4_mul(v0, e0), v0, f32x4_lt(v0, zero));
+                let num1 = v128_bitselect(f32x4_mul(v1, e1), v1, f32x4_lt(v1, zero));
+                v128_store(xp.add(i).cast(), f32x4_div(num0, f32x4_add(one, e0)));
+                v128_store(xp.add(i + 4).cast(), f32x4_div(num1, f32x4_add(one, e1)));
+                i += 8;
+            }
+        }
+    }
 }
 
 #[inline(never)]
@@ -5258,11 +5282,11 @@ fn run_back_stage(
                     s.qt.prepare(D, fn_slice, ch);
                     q8_mat_prepared::<D>(w, OFF_OUT_HID_W, FF, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
                 }
-                add_bias_bytes(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_OUT_HID_B);
+                add_bias_silu_inplace(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_OUT_HID_B);
             } else {
                 fp16_mat_bias(w, OFF_OUT_HID_W, OFF_OUT_HID_B, D, FF, fn_slice, ch, &mut s.ff_hid[..ch * FF], false);
+                silu_inplace(&mut s.ff_hid[..ch * FF]);
             }
-            silu_inplace(&mut s.ff_hid[..ch * FF]);
             io_mat_bias::<FF>(
                 w,
                 OFF_OUT_OUT_W + row_off * FF * 2,
@@ -5599,8 +5623,7 @@ fn run_back_stage_tta_batched(
             let fn_slice = &s.v[f_norm_off + pt * D..f_norm_off + (pt + ch) * D];
             s.qt.prepare_u7(D, fn_slice, ch);
             q8_blk4_mat::<D>(w, OFF_OUT_HID_W, q8_sum_w, SW_OUT_HID, FF, &s.qt, ch, &mut s.ff_hid[..ch * FF]);
-            add_bias_bytes(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_OUT_HID_B);
-            silu_inplace(&mut s.ff_hid[..ch * FF]);
+            add_bias_silu_inplace(&mut s.ff_hid[..ch * FF], ch, FF, w, OFF_OUT_HID_B);
             io_mat_bias::<FF>(
                 w,
                 OFF_OUT_OUT_W + row_off * FF * 2,
