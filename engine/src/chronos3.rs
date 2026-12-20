@@ -6859,3 +6859,7 @@ pub extern "C" fn run_back(handoff_bytes: usize) -> i32 {
         i32::from(s.result[..n_out].iter().all(|v| v.is_finite()))
     })
 }
+
+#[cfg(test)]
+#[path = "chronos3_tests.rs"]
+mod tests;
