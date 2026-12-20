@@ -7,7 +7,7 @@ if ! command -v wasmtime >/dev/null 2>&1; then
   exit 1
 fi
 
-for feat in c3-mini c3-small-front c3-small-back; do
+for feat in c3-mini c3-small-front c3-small-back c3-small-1w; do
   echo "=== wasmtime canary + Ephyra tests: ${feat} ==="
   CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime" \
     RUSTFLAGS='-C target-feature=+simd128,+relaxed-simd' \

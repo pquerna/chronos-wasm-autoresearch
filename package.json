@@ -16,6 +16,7 @@
     "lint:c3": "bash scripts/lint-chronos3.sh",
     "serve": "workerd serve workerd.capnp",
     "serve:small": "workerd serve workerd-small.capnp",
+    "serve:small-1w": "workerd serve workerd-small-1w.capnp",
     "serve:c2": "workerd serve workerd-c2.capnp",
     "evaluate": ".cache/venv/bin/python campaigns/rfc5/evaluate.py --output .cache/c2edge30/eval --cpu 8"
   },

@@ -60,6 +60,26 @@ mod cfg {
     pub const EXPECTED_BYTES: usize = 84_390_056;
 }
 
+#[cfg(all(
+    feature = "c3-small-1w",
+    not(feature = "c3-mini"),
+    not(feature = "c3-small-front"),
+    not(feature = "c3-small-back")
+))]
+mod cfg {
+    pub const VARIANT_ID: u32 = 4;
+    pub const D: usize = 768;
+    pub const FF: usize = 3072;
+    pub const HEADS: usize = 12;
+    pub const NUM_LAYERS: usize = 12;
+    pub const HAS_FRONT: bool = true;
+    pub const HAS_BACK: bool = true;
+    pub const IS_LAST_SHARD: bool = true;
+    pub const AGG_Q6: bool = false;
+    pub const IO_INNER_Q8: bool = true;
+    pub const EXPECTED_BYTES: usize = 0;
+}
+
 use cfg::*;
 
 const HEAD_DIM: usize = 64;
@@ -239,6 +259,7 @@ const OFF_AGG_OUT_RES_B: usize = OFF_AGG_OUT_RES_W + fp16_bytes(Q, D);
 const BACK_END: usize = OFF_AGG_OUT_RES_B + vec_bytes(Q);
 
 const TOTAL_BYTES: usize = if HAS_BACK { BACK_END } else { OFF_BACK };
+#[cfg(not(feature = "c3-small-1w"))]
 const _: () = assert!(TOTAL_BYTES == EXPECTED_BYTES);
 
 #[cfg(feature = "c3-mini")]
@@ -1087,6 +1108,8 @@ const QT_GRP_STRIDE: usize = (TILE + 1) * 64; // 2112 i16s = 4224 B (0x1080)
 struct QuantTile {
     vals: Vec<i16>,
     scales: [f32; TILE + 4],
+    #[cfg(feature = "c3-small-1w")]
+    gsums: Vec<f32>,
 }
 
 impl QuantTile {
@@ -1094,6 +1117,8 @@ impl QuantTile {
         Self {
             vals: vec![0i16; (FF / 64) * QT_GRP_STRIDE],
             scales: [0.0; TILE + 4],
+            #[cfg(feature = "c3-small-1w")]
+            gsums: vec![0.0; (FF / 64) * TILE],
         }
     }
 
@@ -1127,6 +1152,23 @@ impl QuantTile {
                 for g in 0..ng {
                     let sp = rp.add(g * 64);
                     let dp = vp.add(g * QT_GRP_STRIDE);
+                    #[cfg(feature = "c3-small-1w")]
+                    {
+                        let mut gs0 = f32x4_splat(0.0);
+                        let mut gs1 = f32x4_splat(0.0);
+                        let mut gs2 = f32x4_splat(0.0);
+                        let mut gs3 = f32x4_splat(0.0);
+                        for k in (0..64).step_by(16) {
+                            gs0 = f32x4_add(gs0, v128_load(sp.add(k).cast()));
+                            gs1 = f32x4_add(gs1, v128_load(sp.add(k + 4).cast()));
+                            gs2 = f32x4_add(gs2, v128_load(sp.add(k + 8).cast()));
+                            gs3 = f32x4_add(gs3, v128_load(sp.add(k + 12).cast()));
+                        }
+                        let gs = f32x4_add(f32x4_add(gs0, gs1), f32x4_add(gs2, gs3));
+                        let gsum = (f32x4_extract_lane::<0>(gs) + f32x4_extract_lane::<1>(gs))
+                            + (f32x4_extract_lane::<2>(gs) + f32x4_extract_lane::<3>(gs));
+                        *self.gsums.as_mut_ptr().add(g * TILE + t) = gsum;
+                    }
                     macro_rules! quant8 {
                         ($j:expr) => {{
                             let a = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(v128_load(sp.add($j).cast()), inv)));
@@ -6235,6 +6277,8 @@ struct State {
     fp32_4out_buf: Vec<f32>,
     #[cfg(feature = "c3-mini")]
     q8_sum_w: Vec<i16>,
+    #[cfg(feature = "c3-small-1w")]
+    plan: small_1w::WeightPlan,
 }
 
 thread_local! {
@@ -6272,6 +6316,8 @@ fn init_state() -> Box<State> {
         fp32_4out_buf: Vec::new(),
         #[cfg(feature = "c3-mini")]
         q8_sum_w: Vec::new(),
+        #[cfg(feature = "c3-small-1w")]
+        plan: small_1w::WeightPlan::default(),
     })
 }
 
@@ -6290,13 +6336,24 @@ pub extern "C" fn variant_id() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn expected_weight_bytes() -> usize {
-    TOTAL_BYTES
+    #[cfg(feature = "c3-small-1w")]
+    {
+        0
+    }
+    #[cfg(not(feature = "c3-small-1w"))]
+    {
+        TOTAL_BYTES
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn reserve_weights(size: usize) -> *mut u8 {
     with_state(|s| {
-        if size != TOTAL_BYTES || !s.weights.is_empty() {
+        #[cfg(feature = "c3-small-1w")]
+        let bad = size == 0 || size > 88_000_000 || !s.weights.is_empty();
+        #[cfg(not(feature = "c3-small-1w"))]
+        let bad = size != TOTAL_BYTES || !s.weights.is_empty();
+        if bad {
             return std::ptr::null_mut();
         }
         s.weights = vec![0u8; size];
@@ -6339,6 +6396,20 @@ fn compute_q8_blk4_sum_w(w: &[u8], mat_off: usize, sum_w: &mut [i16], sum_off: u
 #[unsafe(no_mangle)]
 pub extern "C" fn finish_weights() -> i32 {
     with_state(|s| {
+        #[cfg(feature = "c3-small-1w")]
+        {
+            if s.ready {
+                return 0;
+            }
+            let Some(plan) = small_1w::WeightPlan::parse(&s.weights) else {
+                return 0;
+            };
+            s.plan = plan;
+            s.ready = true;
+            1
+        }
+        #[cfg(not(feature = "c3-small-1w"))]
+        {
         if s.ready || s.weights.len() != TOTAL_BYTES {
             return 0;
         }
@@ -6485,6 +6556,7 @@ pub extern "C" fn finish_weights() -> i32 {
         }
         s.ready = true;
         1
+        }
     })
 }
 
@@ -6570,12 +6642,55 @@ pub extern "C" fn run_forecast(
     has_text: u32,
     has_agg: u32,
 ) -> i32 {
-    #[cfg(not(any(feature = "c3-mini", feature = "c3-small-front")))]
+    #[cfg(not(any(feature = "c3-mini", feature = "c3-small-front", feature = "c3-small-1w")))]
     {
         let _ = (n_rows, n_targets, ctx_len, horizon, has_text, has_agg);
         0
     }
-    #[cfg(any(feature = "c3-mini", feature = "c3-small-front"))]
+    #[cfg(feature = "c3-small-1w")]
+    {
+        with_state(|st| {
+            if !st.ready || has_agg != 0 {
+                return 0;
+            }
+            let s = &mut *st;
+            let (q_lo, q_hi) = (s.q_lo, s.q_hi);
+            s.q_lo = 0;
+            s.q_hi = Q - 1;
+            let ok = small_1w::run_front_stage_1w(
+                &s.weights,
+                &s.plan,
+                n_rows,
+                n_targets,
+                ctx_len,
+                horizon,
+                has_text != 0,
+                &s.context,
+                &s.future_cov,
+                &s.text_embeds,
+                &s.text_counts,
+                &s.row_tags,
+                &s.scale_hints,
+                &mut s.meta,
+                &mut s.scratch,
+            );
+            if !ok {
+                return 0;
+            }
+            small_1w::run_encoder_layers_1w(&s.weights, &s.plan, &s.meta, &mut s.scratch);
+            small_1w::run_back_stage_1w(&s.weights, &s.plan, &s.meta, &mut s.scratch, q_lo, q_hi, &mut s.result);
+            for r in 0..n_targets {
+                let r_base = r * Q * horizon;
+                for q in q_lo..=q_hi {
+                    if !s.result[r_base + q * horizon..r_base + (q + 1) * horizon].iter().all(|v| v.is_finite()) {
+                        return 0;
+                    }
+                }
+            }
+            1
+        })
+    }
+    #[cfg(all(any(feature = "c3-mini", feature = "c3-small-front"), not(feature = "c3-small-1w")))]
     with_state(|st| {
         if !st.ready {
             return 0;
@@ -6951,6 +7066,10 @@ pub extern "C" fn run_back(handoff_bytes: usize) -> i32 {
         i32::from(s.result[..n_out].iter().all(|v| v.is_finite()))
     })
 }
+
+#[cfg(feature = "c3-small-1w")]
+#[path = "chronos3_small_1w.rs"]
+mod small_1w;
 
 #[cfg(test)]
 #[path = "chronos3_tests.rs"]

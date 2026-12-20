@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-for feat in c3-mini c3-small-front c3-small-back; do
+for feat in c3-mini c3-small-front c3-small-back c3-small-1w; do
   echo "=== clippy: ${feat} ==="
   RUSTFLAGS='-C target-feature=+simd128,+relaxed-simd' \
     cargo clippy --locked --manifest-path engine/Cargo.toml \
