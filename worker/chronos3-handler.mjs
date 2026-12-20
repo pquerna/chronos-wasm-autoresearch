@@ -1082,9 +1082,10 @@ async function loadModel(module, artifact, env) {
     throw new Error(`Missing or wrong-size Chronos-3 artifact: ${artifact.key}`);
   }
   const {exports} = new WebAssembly.Instance(module);
-  if (exports.expected_weight_bytes() !== size) {
+  const expectedBytes = exports.expected_weight_bytes();
+  if (expectedBytes !== 0 && expectedBytes !== size) {
     await body.cancel();
-    throw new Error(`Artifact byte size ${size} does not match WASM expected ${exports.expected_weight_bytes()}`);
+    throw new Error(`Artifact byte size ${size} does not match WASM expected ${expectedBytes}`);
   }
   const pointer = exports.reserve_weights(size);
   if (!pointer) {

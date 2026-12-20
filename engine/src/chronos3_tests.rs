@@ -696,3 +696,233 @@ fn guarded_buf_detects_leading_and_trailing_overruns() {
     b2.data[CANARY_PAD - 1] = 0.0;
     assert!(b2.check_canaries("leading").is_err());
 }
+
+#[cfg(feature = "c3-small-1w")]
+#[test]
+fn ephyra_q4a_blk4_mat_canary_differential() {
+    const IN: usize = 128;
+    const NG: usize = IN / 64;
+
+    let report = check(
+        &pbt_cfg(100, 0xC3_0010),
+        |g: &mut Source| {
+            let n = [1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16][g.int(0..=10)];
+            let nb = [1, 2, 3, 4][g.int(0..=3)];
+            let out_dim = nb * 4;
+            let x = gen_f32_vec(g, n * IN, -4.0, 4.0);
+            let w_scales: Vec<f32> = (0..(nb * NG * 4)).map(|_| gen_f32_range(g, 0.005, 0.2)).collect();
+            let w_zeros: Vec<f32> = (0..(nb * NG * 4)).map(|_| gen_f32_range(g, -1.5, 0.5)).collect();
+            let w_q: Vec<u8> = (0..(nb * NG * 256)).map(|_| g.int(0u8..=15u8)).collect();
+            (n, nb, out_dim, x, w_scales, w_zeros, w_q)
+        },
+        |(n, nb, out_dim, x, w_scales, w_zeros, w_q)| -> Result<(), String> {
+            // Pack Q4a_BLK4: per 4-row block, [ng*8 B f16 scales | ng*8 B f16 zeros | ng*128 B nibbles].
+            let blk_bytes = NG * 144;
+            let mut w_blob = vec![0u8; nb * blk_bytes];
+            for rb in 0..nb {
+                let blk = &mut w_blob[rb * blk_bytes..(rb + 1) * blk_bytes];
+                for g in 0..NG {
+                    for r4 in 0..4 {
+                        let s_idx = (rb * NG + g) * 4 + r4;
+                        let hs = f32_to_f16(w_scales[s_idx]);
+                        let hz = f32_to_f16(w_zeros[s_idx]);
+                        blk[g * 8 + r4 * 2..g * 8 + r4 * 2 + 2].copy_from_slice(&hs.to_le_bytes());
+                        blk[NG * 8 + g * 8 + r4 * 2..NG * 8 + g * 8 + r4 * 2 + 2].copy_from_slice(&hz.to_le_bytes());
+                        let q_src = (rb * NG + g) * 256 + r4 * 64;
+                        let q_dst = NG * 16 + g * 128 + r4 * 32;
+                        for k in 0..16 {
+                            blk[q_dst + k] = w_q[q_src + k] | (w_q[q_src + 16 + k] << 4);
+                            blk[q_dst + 16 + k] = w_q[q_src + 32 + k] | (w_q[q_src + 48 + k] << 4);
+                        }
+                    }
+                }
+            }
+
+            let w_guard = GuardedBuf::new_u8(&w_blob);
+            let x_guard = GuardedBuf::new_f32(&x);
+            let mut y_guard = GuardedBuf::zeros_f32(n * out_dim);
+
+            let mut qt = QuantTile::new();
+            qt.prepare(IN, x_guard.as_slice(), n);
+            small_1w::q4a_blk4_mat::<IN>(w_guard.as_slice(), 0, out_dim, &qt, n, y_guard.as_mut_slice());
+
+            let mut y_i8_guard = GuardedBuf::zeros_f32(n * out_dim);
+            small_1w::prepare_qt_i8_1w(&mut qt, IN, x_guard.as_slice(), n, false);
+            small_1w::q4a_blk4_i8_mat::<IN>(w_guard.as_slice(), 0, out_dim, &qt, n, y_i8_guard.as_mut_slice());
+
+            w_guard.check_canaries("q4a_blk4_mat.w")?;
+            x_guard.check_canaries("q4a_blk4_mat.x")?;
+            y_guard.check_canaries("q4a_blk4_mat.y")?;
+            y_i8_guard.check_canaries("q4a_blk4_i8_mat.y")?;
+
+            // Clean-room scalar oracle: exact dequant (q * s + z) dotted with x.
+            for t in 0..n {
+                for rb in 0..nb {
+                    for r4 in 0..4 {
+                        let r = rb * 4 + r4;
+                        let mut acc = 0.0f64;
+                        for g in 0..NG {
+                            let s_idx = (rb * NG + g) * 4 + r4;
+                            let ws = f16_to_f32(f32_to_f16(w_scales[s_idx])) as f64;
+                            let wz = f16_to_f32(f32_to_f16(w_zeros[s_idx])) as f64;
+                            let q_src = (rb * NG + g) * 256 + r4 * 64;
+                            for k in 0..64 {
+                                let w_val = (w_q[q_src + k] as f64) * ws + wz;
+                                acc += w_val * (x[t * IN + g * 64 + k] as f64);
+                            }
+                        }
+                        // Exact scalar oracle for signed i8 activation quantization:
+                        let max_abs_x = x[t * IN..(t + 1) * IN].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                        let x_sc = max_abs_x / 127.0;
+                        let inv_x = if x_sc > 0.0 { x_sc.recip() } else { 0.0 };
+                        let mut acc_i8 = 0.0f64;
+                        for g in 0..NG {
+                            let s_idx = (rb * NG + g) * 4 + r4;
+                            let ws = f16_to_f32(f32_to_f16(w_scales[s_idx])) as f64;
+                            let wz = f16_to_f32(f32_to_f16(w_zeros[s_idx])) as f64;
+                            let q_src = (rb * NG + g) * 256 + r4 * 64;
+                            let mut gdot_i8 = 0i64;
+                            let mut gsum_x = 0.0f64;
+                            for k in 0..64 {
+                                let xv = x[t * IN + g * 64 + k];
+                                gsum_x += xv as f64;
+                                let xq = (xv * inv_x).round_ties_even().clamp(-127.0, 127.0) as i64;
+                                gdot_i8 += (w_q[q_src + k] as i64) * xq;
+                            }
+                            acc_i8 += (gdot_i8 as f64) * ws * (x_sc as f64) + gsum_x * wz;
+                        }
+                        check_close(y_guard.as_slice()[t * out_dim + r], acc as f32, 2e-2, 2e-3, "q4a_blk4_mat")?;
+                        check_close(y_i8_guard.as_slice()[t * out_dim + r], acc_i8 as f32, 5e-3, 1e-3, "q4a_blk4_i8_mat_exact")?;
+                        check_close(y_i8_guard.as_slice()[t * out_dim + r], acc as f32, 0.75, 5e-2, "q4a_blk4_i8_mat_f64")?;
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+    report.assert_passed();
+}
+
+#[cfg(feature = "c3-small-1w")]
+#[test]
+fn ephyra_q12_g64_mat_bias_canary_differential() {
+    let report = check(
+        &pbt_cfg(80, 0xC3_0011),
+        |g: &mut Source| {
+            let n = [1, 2, 3, 5, 8][g.int(0..=4)];
+            let in_dim = [64, 128][g.int(0..=1)];
+            let total_rows = 12usize;
+            let row_off = [0, 4, 8][g.int(0..=2)];
+            let out_dim = [4, total_rows - row_off][g.int(0..=1)];
+            let add = g.bool_with(0.5);
+            let ng = in_dim / 64;
+            let w_scales: Vec<f32> = (0..(total_rows * ng)).map(|_| gen_f32_range(g, 0.0005, 0.01)).collect();
+            let w_q: Vec<i16> = (0..(total_rows * in_dim)).map(|_| g.int(-2047i16..=2047i16)).collect();
+            let bias = gen_f32_vec(g, total_rows, -1.0, 1.0);
+            let x = gen_f32_vec(g, n * in_dim, -2.0, 2.0);
+            let y_init = gen_f32_vec(g, n * out_dim, -1.0, 1.0);
+            (n, in_dim, total_rows, row_off, out_dim, add, w_scales, w_q, bias, x, y_init)
+        },
+        |(n, in_dim, total_rows, row_off, out_dim, add, w_scales, w_q, bias, x, y_init)| -> Result<(), String> {
+            let ng = in_dim / 64;
+            let mut s_bytes = Vec::with_capacity(total_rows * ng * 2);
+            let mut lo_bytes = Vec::with_capacity(total_rows * ng * 64);
+            let mut hi_bytes = Vec::with_capacity(total_rows * ng * 32);
+            for r in 0..total_rows {
+                for g in 0..ng {
+                    s_bytes.extend_from_slice(&f32_to_f16(w_scales[r * ng + g]).to_le_bytes());
+                    let base = r * in_dim + g * 64;
+                    let mut u = [0u16; 64];
+                    for k in 0..64 {
+                        u[k] = (w_q[base + k] as i32 + 2048) as u16;
+                        lo_bytes.push((u[k] & 0xFF) as u8);
+                    }
+                    for k in 0..16 {
+                        hi_bytes.push(((u[k] >> 8) as u8) | (((u[16 + k] >> 8) as u8) << 4));
+                    }
+                    for k in 0..16 {
+                        hi_bytes.push(((u[32 + k] >> 8) as u8) | (((u[48 + k] >> 8) as u8) << 4));
+                    }
+                }
+            }
+            let b_bytes = pack_f32_le_bytes(&bias);
+            let b_off = s_bytes.len() + lo_bytes.len() + hi_bytes.len();
+            let mut blob = Vec::with_capacity(b_off + b_bytes.len());
+            blob.extend_from_slice(&s_bytes);
+            blob.extend_from_slice(&lo_bytes);
+            blob.extend_from_slice(&hi_bytes);
+            blob.extend_from_slice(&b_bytes);
+
+            let w_guard = GuardedBuf::new_u8(&blob);
+            let x_guard = GuardedBuf::new_f32(&x);
+            let mut y_guard = GuardedBuf::new_f32(&y_init);
+
+            small_1w::q12_g64_mat_bias(
+                w_guard.as_slice(),
+                0,
+                b_off,
+                in_dim,
+                total_rows,
+                row_off,
+                out_dim,
+                x_guard.as_slice(),
+                n,
+                y_guard.as_mut_slice(),
+                add,
+            );
+            w_guard.check_canaries("q12_g64_mat_bias.w")?;
+            x_guard.check_canaries("q12_g64_mat_bias.x")?;
+            y_guard.check_canaries("q12_g64_mat_bias.y")?;
+
+            for t in 0..n {
+                for r in 0..out_dim {
+                    let gr = row_off + r;
+                    let mut acc = bias[gr] as f64;
+                    for g in 0..ng {
+                        let ws = f16_to_f32(f32_to_f16(w_scales[gr * ng + g])) as f64;
+                        let base = gr * in_dim + g * 64;
+                        let mut gdot = 0.0f64;
+                        for k in 0..64 {
+                            gdot += (w_q[base + k] as f64) * (x[t * in_dim + g * 64 + k] as f64);
+                        }
+                        acc += gdot * ws;
+                    }
+                    let want = if add { y_init[t * out_dim + r] + acc as f32 } else { acc as f32 };
+                    check_close(y_guard.as_slice()[t * out_dim + r], want, 3e-4, 3e-4, "q12_g64_mat_bias")?;
+                }
+            }
+            Ok(())
+        },
+    );
+    report.assert_passed();
+}
+
+#[cfg(feature = "c3-small-1w")]
+#[test]
+fn ephyra_fwht64_orthogonal_and_matches_hadamard_matrix() {
+    let report = check(
+        &pbt_cfg(100, 0xC3_0012),
+        |g: &mut Source| -> [f32; 64] { std::array::from_fn(|_| gen_f32_range(g, -10.0, 10.0)) },
+        |x| -> Result<(), String> {
+            let mut y = [0.0f32; 64];
+            let mut z = [0.0f32; 64];
+            small_1w::fwht64_group(&x, &mut y);
+            small_1w::fwht64_group(&y, &mut z);
+            // Involution: H_64 * (H_64 * x) == x
+            for i in 0..64 {
+                check_close(z[i], x[i], 2e-5, 2e-5, "fwht64_involution")?;
+            }
+            // Exact clean-room H_64 matrix multiply: H[i, j] = (-1)^popcnt(i & j) / 8
+            for i in 0usize..64 {
+                let mut acc = 0.0f64;
+                for j in 0usize..64 {
+                    let sign = if ((i & j).count_ones() & 1) == 0 { 1.0 } else { -1.0 };
+                    acc += sign * (x[j] as f64);
+                }
+                check_close(y[i], (acc * 0.125) as f32, 2e-5, 2e-5, "fwht64_matrix")?;
+            }
+            Ok(())
+        },
+    );
+    report.assert_passed();
+}
