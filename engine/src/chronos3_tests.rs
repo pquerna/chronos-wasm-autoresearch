@@ -324,7 +324,7 @@ fn ephyra_rms_norm_and_rope_canary_differential() {
                 gen_f32_vec(g, n_rows * HEAD_DIM, -6.0, 6.0)
             };
             let gamma = gen_f32_vec(g, HEAD_DIM, -2.0, 2.0);
-            let theta = gen_f32_vec(g, HEAD_DIM / 2, -3.14, 3.14);
+            let theta = gen_f32_vec(g, HEAD_DIM / 2, -core::f32::consts::PI, core::f32::consts::PI);
             let cos_h: Vec<f32> = theta.iter().map(|t| t.cos()).collect();
             let sin_h: Vec<f32> = theta.iter().map(|t| t.sin()).collect();
             let scale_mult = gen_f32_range(g, 0.1, 2.0);
