@@ -1060,24 +1060,48 @@ function applyPostProcessing(raw103, contextRows, nTargets, horizon, {floor, cei
 }
 
 async function loadModel(module, artifact, env) {
+  const keySha = artifact?.totalSha256 ?? artifact?.sha256;
+  const hasRange = Number.isSafeInteger(artifact?.rangeOffset) && artifact.rangeOffset >= 0;
   if (!artifact || !Number.isSafeInteger(artifact.size) || artifact.size < 16 || artifact.size > MAX_ARTIFACT ||
-      !/^[a-f0-9]{64}$/.test(artifact.sha256) || artifact.key !== `chronos-3/${artifact.sha256}.bin`) {
+      !/^[a-f0-9]{64}$/.test(artifact.sha256) || !/^[a-f0-9]{64}$/.test(keySha) ||
+      artifact.key !== `chronos-3/${keySha}.bin`) {
     throw new Error('Invalid Chronos-3 build artifact metadata');
   }
-  let size, body;
+  const size = artifact.size;
+  let body;
+  let skipBytes = 0;
+  let sizeOk = false;
   if (env.ARTIFACTS) {
-    const object = await env.ARTIFACTS.get(artifact.key);
-    if (object) ({size, body} = object);
+    const object = hasRange
+      ? await env.ARTIFACTS.get(artifact.key, {range: {offset: artifact.rangeOffset, length: size}})
+      : await env.ARTIFACTS.get(artifact.key);
+    if (object) {
+      sizeOk = hasRange
+        ? object.size >= artifact.rangeOffset + size
+        : object.size === size;
+      body = object.body;
+    }
   } else if (env.ARTIFACT_DISK) {
-    const response = await env.ARTIFACT_DISK.fetch(`http://artifact/${artifact.key}`);
+    const reqInit = hasRange
+      ? {headers: {Range: `bytes=${artifact.rangeOffset}-${artifact.rangeOffset + size - 1}`}}
+      : undefined;
+    const response = await env.ARTIFACT_DISK.fetch(`http://artifact/${artifact.key}`, reqInit);
     if (response.ok) {
-      size = Number(response.headers.get('content-length'));
+      const contentLen = Number(response.headers.get('content-length'));
+      if (hasRange && response.status === 206) {
+        sizeOk = contentLen === size;
+      } else if (hasRange) {
+        sizeOk = contentLen >= artifact.rangeOffset + size;
+        skipBytes = artifact.rangeOffset;
+      } else {
+        sizeOk = contentLen === size;
+      }
       body = response.body;
     } else {
       await response.body?.cancel();
     }
   }
-  if (size !== artifact.size || !body) {
+  if (!sizeOk || !body) {
     await body?.cancel();
     throw new Error(`Missing or wrong-size Chronos-3 artifact: ${artifact.key}`);
   }
@@ -1100,15 +1124,34 @@ async function loadModel(module, artifact, env) {
   const reader = body.getReader({mode: 'byob'});
   let buffer = new Uint8Array(ARTIFACT_CHUNK);
   let offset = 0;
+  let skipped = 0;
   try {
     while (true) {
       const {done, value} = await reader.read(buffer);
       if (done) break;
-      if (offset + value.byteLength > size) throw new Error('Oversize Chronos-3 artifact stream');
-      target.set(value, offset);
-      offset += value.byteLength;
-      if (writer) await writer.write(value);
+      let slice = value;
+      if (skipped < skipBytes) {
+        const drop = Math.min(skipBytes - skipped, slice.byteLength);
+        skipped += drop;
+        if (drop === slice.byteLength) {
+          buffer = new Uint8Array(value.buffer);
+          continue;
+        }
+        slice = slice.subarray(drop);
+      }
+      if (hasRange && skipBytes > 0 && offset + slice.byteLength > size) {
+        slice = slice.subarray(0, size - offset);
+      } else if (offset + slice.byteLength > size) {
+        throw new Error('Oversize Chronos-3 artifact stream');
+      }
+      target.set(slice, offset);
+      offset += slice.byteLength;
+      if (writer) await writer.write(slice);
       buffer = new Uint8Array(value.buffer);
+      if (hasRange && skipBytes > 0 && offset === size) {
+        await reader.cancel();
+        break;
+      }
     }
     if (writer) await writer.close();
     const gotSha = checksum ? await checksum : toHex(await crypto.subtle.digest('SHA-256', target));
@@ -1274,6 +1317,37 @@ function buildRuntime({module, artifact, role}) {
     }
     if (role === 'mini') {
       const raw103 = new Float32Array(eng.memory.buffer, eng.result_ptr(), nTargets * Q_COUNT * horizon);
+      if (hasAgg && typeof eng.variant_id === 'function' && eng.variant_id() === 4) {
+        if (!env.CHRONOS_AGG || typeof env.CHRONOS_AGG.fetch !== 'function') {
+          throw new InputError('Aggregation requires the CHRONOS_AGG sidecar binding', 501);
+        }
+        const hLen = eng.handoff_len();
+        const handoff = new Uint8Array(eng.memory.buffer, eng.handoff_ptr(), hLen).slice();
+        const tAgg0 = performance.now();
+        const resp = await env.CHRONOS_AGG.fetch('http://agg/agg', {
+          method: 'POST',
+          headers: {'content-type': 'application/octet-stream'},
+          body: handoff,
+        });
+        const aggMs = performance.now() - tAgg0;
+        if (!resp.ok) {
+          const msg = await resp.text().catch(() => '');
+          throw new Error(`Aggregation sidecar failed (${resp.status}): ${msg}`);
+        }
+        const aggLinearBytes = Number(resp.headers.get('x-chronos-linear-bytes') ?? '0');
+        const buf = await resp.arrayBuffer();
+        const expectedF32 = nTargets * 3 * Q_COUNT;
+        if (buf.byteLength !== expectedF32 * 4) {
+          throw new Error(`Unexpected agg sidecar byte length ${buf.byteLength}, expected ${expectedF32 * 4}`);
+        }
+        return {
+          raw103: raw103.slice(),
+          aggRaw: new Float32Array(buf),
+          handoffBytes: hLen,
+          backLinearBytes: aggLinearBytes,
+          backMs: aggMs,
+        };
+      }
       const aggRaw = hasAgg
         ? new Float32Array(eng.memory.buffer, eng.agg_result_ptr(), nTargets * 3 * Q_COUNT)
         : null;
@@ -1445,6 +1519,58 @@ function buildRuntime({module, artifact, role}) {
         });
       }
 
+      if (role === 'small-agg') {
+        if (path !== '/agg') return Response.json({error: 'Not found'}, {status: 404});
+        if (request.method !== 'POST') return Response.json({error: 'Method not allowed'}, {status: 405, headers: {allow: 'POST'}});
+        if (Number(request.headers.get('content-length')) > MAX_SHARD_BODY) {
+          return Response.json({error: 'Aggregation handoff too large'}, {status: 413});
+        }
+        const buf = await request.arrayBuffer();
+        if (buf.byteLength < 16 || buf.byteLength > MAX_SHARD_BODY) {
+          return Response.json({error: 'Invalid aggregation handoff size'}, {status: 400});
+        }
+        const view = new DataView(buf);
+        const magic = String.fromCharCode(...new Uint8Array(buf, 0, 8));
+        if (magic !== 'C3AGG001') {
+          return Response.json({error: 'Invalid aggregation handoff magic'}, {status: 400});
+        }
+        const nTargets = view.getUint32(8, true);
+
+        if (pending >= MAX_PENDING) {
+          return Response.json({error: 'Isolate busy'}, {status: 429});
+        }
+        pending += 1;
+        const job = serial.then(async () => {
+          let eng;
+          try {
+            eng = await ensureEngine(env, ctx);
+          } catch (error) {
+            console.error('Chronos-3 agg sidecar initialization failed:', error);
+            return Response.json({error: 'Model unavailable'}, {status: 503});
+          }
+          if (buf.byteLength > eng.handoff_capacity()) {
+            return Response.json({error: 'Handoff exceeds agg sidecar capacity'}, {status: 413});
+          }
+          new Uint8Array(eng.memory.buffer, eng.handoff_ptr(), buf.byteLength).set(new Uint8Array(buf));
+          if (!eng.run_agg(buf.byteLength)) {
+            return Response.json({error: 'Aggregation sidecar execution failed'}, {status: 500});
+          }
+          const nAgg = nTargets * 3 * Q_COUNT;
+          const out = new Float32Array(eng.memory.buffer, eng.agg_result_ptr(), nAgg).slice();
+          const headers = {'content-type': 'application/octet-stream'};
+          if (env.LOCAL_DIAGNOSTICS === '1') {
+            headers['x-chronos-linear-bytes'] = String(eng.memory.buffer.byteLength);
+          }
+          return new Response(out.buffer, {headers});
+        });
+        serial = job.catch(() => {});
+        try {
+          return await job;
+        } finally {
+          pending -= 1;
+        }
+      }
+
       if (role === 'small-back') {
         if (path !== '/shard') return Response.json({error: 'Not found'}, {status: 404});
         if (request.method !== 'POST') return Response.json({error: 'Method not allowed'}, {status: 405, headers: {allow: 'POST'}});
@@ -1514,6 +1640,9 @@ function buildRuntime({module, artifact, role}) {
       } catch (error) {
         if (!(error instanceof InputError)) throw error;
         return Response.json({error: error.message}, {status: error.status});
+      }
+      if (input.aggMask !== null && artifact?.variantId === 4 && (!env.CHRONOS_AGG || typeof env.CHRONOS_AGG.fetch !== 'function')) {
+        return Response.json({error: 'Aggregation requires the CHRONOS_AGG sidecar binding'}, {status: 501});
       }
 
       let resolved;
@@ -1594,4 +1723,16 @@ export function createChronos3FrontWorker(module, artifact) {
 
 export function createChronos3BackWorker(module, artifact) {
   return buildRuntime({module, artifact, role: 'small-back'});
+}
+
+export function createChronos3AggWorker(module, artifact) {
+  const slice = {
+    ...artifact,
+    variant: 'small-agg',
+    variantId: artifact.aggVariantId ?? 5,
+    size: artifact.aggSize,
+    sha256: artifact.aggSha256,
+    rangeOffset: artifact.aggOffset,
+  };
+  return buildRuntime({module, artifact: slice, role: 'small-agg'});
 }

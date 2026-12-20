@@ -12,6 +12,20 @@ const config :Workerd.Config = (
       ],
       bindings = [
         (name = "ARTIFACT_DISK", service = "artifact"),
+        (name = "CHRONOS_AGG", service = "chronos-3-small-agg"),
+        (name = "LOCAL_DIAGNOSTICS", text = "1"),
+      ],
+    )),
+    (name = "chronos-3-small-agg", worker = (
+      compatibilityDate = "2026-12-01",
+      modules = [
+        (name = "c3-small-agg.mjs", esModule = embed "worker/c3-small-agg.mjs"),
+        (name = "chronos3-handler.mjs", esModule = embed "worker/chronos3-handler.mjs"),
+        (name = "generated/engine-c3-small-agg.wasm", wasm = embed "worker/generated/engine-c3-small-agg.wasm"),
+        (name = "generated/artifact-c3-small-1w.json", json = embed "worker/generated/artifact-c3-small-1w.json"),
+      ],
+      bindings = [
+        (name = "ARTIFACT_DISK", service = "artifact"),
         (name = "LOCAL_DIAGNOSTICS", text = "1"),
       ],
     )),
