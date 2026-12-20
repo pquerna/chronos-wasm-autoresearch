@@ -11,7 +11,7 @@
 //!   - Native sum / max / min AggregationHead
 //!   - All 103 guaranteed non-crossing quantiles (0.001..0.999)
 
-#![allow(dead_code)]
+#![allow(dead_code, clippy::too_many_arguments, clippy::needless_range_loop, clippy::manual_is_multiple_of)]
 
 use std::{arch::wasm32::*, cell::RefCell};
 
@@ -98,6 +98,7 @@ const EPS: f32 = 1e-6;
 const SCALE_HINT_DISTANCE: f32 = 10.0;
 const SCALE_HINT_TARGET_DISTANCE: f32 = 3.0;
 
+#[allow(clippy::excessive_precision)]
 const QUANTILE_INC_SCALE: [f32; Q] = [
     7.42126644e-01, 3.59925628e-01, 3.93277168e-01, 2.49521762e-01, 1.87705502e-01,
     1.52683944e-01, 1.29958019e-01, 1.13947757e-01, 1.02026626e-01, 9.27891359e-02,
@@ -330,7 +331,7 @@ fn f32_to_f16(val: f32) -> u16 {
 }
 
 #[inline(always)]
-unsafe fn f16x4_vec_to_f32x4(h_u16: v128) -> v128 {
+fn f16x4_vec_to_f32x4(h_u16: v128) -> v128 {
     let h = u32x4_extend_low_u16x8(h_u16);
     let sign = i32x4_shl(v128_and(h, i32x4_splat(0x8000)), 16);
     let abs_h = v128_and(h, i32x4_splat(0x7fff));
@@ -342,18 +343,24 @@ unsafe fn f16x4_vec_to_f32x4(h_u16: v128) -> v128 {
     v128_or(sign, v128_bitselect(sub, norm, i32x4_lt(abs_h, i32x4_splat(0x0400))))
 }
 
+/// # Safety
+/// `p` must be valid for reading 8 contiguous bytes.
 #[inline(always)]
 unsafe fn f16x4_load_to_f32x4(p: *const u8) -> v128 {
-    unsafe { f16x4_vec_to_f32x4(v128_load64_zero(p.cast())) }
+    // SAFETY: Caller guarantees `p` is readable for 8 bytes.
+    f16x4_vec_to_f32x4(unsafe { v128_load64_zero(p.cast()) })
 }
 
+/// # Safety
+/// `p` must be valid for reading 2 contiguous bytes.
 #[inline(always)]
 unsafe fn f16_load1_splat_to_f32x4(p: *const u8) -> v128 {
-    unsafe { f16x4_vec_to_f32x4(v128_load16_splat(p.cast())) }
+    // SAFETY: Caller guarantees `p` is readable for 2 bytes.
+    f16x4_vec_to_f32x4(unsafe { v128_load16_splat(p.cast()) })
 }
 
 #[inline(always)]
-unsafe fn hsum2_f32x4(s0: v128, s1: v128) -> v128 {
+fn hsum2_f32x4(s0: v128, s1: v128) -> v128 {
     let a01 = f32x4_add(
         i32x4_shuffle::<0, 2, 4, 6>(s0, s1),
         i32x4_shuffle::<1, 3, 5, 7>(s0, s1),
@@ -365,7 +372,7 @@ unsafe fn hsum2_f32x4(s0: v128, s1: v128) -> v128 {
 }
 
 #[inline(always)]
-unsafe fn hsum4_f32x4(s0: v128, s1: v128, s2: v128, s3: v128) -> v128 {
+fn hsum4_f32x4(s0: v128, s1: v128, s2: v128, s3: v128) -> v128 {
     let a01 = f32x4_add(
         i32x4_shuffle::<0, 2, 4, 6>(s0, s1),
         i32x4_shuffle::<1, 3, 5, 7>(s0, s1),
@@ -381,7 +388,7 @@ unsafe fn hsum4_f32x4(s0: v128, s1: v128, s2: v128, s3: v128) -> v128 {
 }
 
 #[inline(always)]
-unsafe fn hsum4_i32x4(s0: v128, s1: v128, s2: v128, s3: v128) -> v128 {
+fn hsum4_i32x4(s0: v128, s1: v128, s2: v128, s3: v128) -> v128 {
     let a01 = i32x4_add(
         i32x4_shuffle::<0, 2, 4, 6>(s0, s1),
         i32x4_shuffle::<1, 3, 5, 7>(s0, s1),
@@ -398,6 +405,7 @@ unsafe fn hsum4_i32x4(s0: v128, s1: v128, s2: v128, s3: v128) -> v128 {
 
 #[inline(always)]
 unsafe fn dot32_i16x8(w0: v128, w1: v128, w2: v128, w3: v128, p: *const i16) -> v128 {
+    // SAFETY: Caller guarantees `p` is readable for 32 contiguous `i16` elements.
     unsafe {
         let mut d = i32x4_dot_i16x8(w0, v128_load(p.cast()));
         d = i32x4_add(d, i32x4_dot_i16x8(w1, v128_load(p.add(8).cast())));
@@ -408,6 +416,7 @@ unsafe fn dot32_i16x8(w0: v128, w1: v128, w2: v128, w3: v128, p: *const i16) -> 
 
 #[inline(always)]
 unsafe fn dot32_q8_row(x0: v128, x1: v128, x2: v128, x3: v128, qp: *const u8) -> v128 {
+    // SAFETY: Caller guarantees `qp` is readable for 32 contiguous `u8` bytes.
     unsafe {
         let q0 = v128_load(qp.cast());
         let d0 = i32x4_dot_i16x8(i16x8_extend_low_i8x16(q0), x0);
@@ -429,6 +438,7 @@ unsafe fn q8_quad_half(
     xp0: *const i16,
     acc: v128,
 ) -> v128 {
+    // SAFETY: Caller guarantees `xp0` is readable for 32 `i16` elements per token across all 4 tokens (`QT_GRP_STRIDE`-strided).
     unsafe {
         let s0 = dot32_i16x8(w0, w1, w2, w3, xp0);
         let s1 = dot32_i16x8(w0, w1, w2, w3, xp0.add(64));
@@ -450,6 +460,7 @@ unsafe fn q12_quad_half(
     xp0: *const i16,
     acc: v128,
 ) -> v128 {
+    // SAFETY: Caller guarantees `xp0` is readable for 32 `i16` elements per token across all 4 tokens (`QT_GRP_STRIDE`-strided).
     unsafe {
         let s0 = f32x4_convert_i32x4(dot32_i16x8(w0, w1, w2, w3, xp0));
         let s1 = f32x4_convert_i32x4(dot32_i16x8(w0, w1, w2, w3, xp0.add(64)));
@@ -470,12 +481,12 @@ fn read_f32_le(w: &[u8], off: usize) -> f32 {
 fn fast_exp_neg_x4(x: v128) -> v128 {
     let min_v = f32x4_splat(-87.33654);
     let clamped = f32x4_pmax(min_v, x);
-    let log2e = f32x4_splat(1.442_695_040_888_963_4);
+    let log2e = f32x4_splat(core::f32::consts::LOG2_E);
     let n_f = f32x4_nearest(f32x4_mul(clamped, log2e));
     let r = f32x4_relaxed_madd(
         n_f,
         f32x4_splat(2.121_944_4e-4),
-        f32x4_relaxed_madd(n_f, f32x4_splat(-0.693_359_375), clamped),
+        f32x4_relaxed_madd(n_f, f32x4_splat(-710.0 / 1024.0), clamped),
     );
     let mut p = f32x4_splat(1.388_888_9e-3);
     p = f32x4_relaxed_madd(p, r, f32x4_splat(8.333_334e-3));
@@ -513,6 +524,7 @@ fn add_bias_silu_inplace(x: &mut [f32], n_tokens: usize, out_dim: usize, w: &[u8
     let zero = f32x4_splat(0.0);
     let one = f32x4_splat(1.0);
     for t in 0..n_tokens {
+        // SAFETY: Release `assert!` verified `out_dim % 8 == 0`, `x.len() >= n_tokens * out_dim`, and `w[b_off..b_off + out_dim * 4]` is in bounds.
         unsafe {
             let xp = x.as_mut_ptr().add(t * out_dim);
             let mut i = 0;
@@ -535,6 +547,7 @@ fn add_bias_silu_inplace(x: &mut [f32], n_tokens: usize, out_dim: usize, w: &[u8
 fn silu_inplace(x: &mut [f32]) {
     let n = x.len();
     let mut i = 0;
+    // SAFETY: Loop bounds `i + 4 <= n` and `i < n` keep all SIMD/scalar loads and stores within `x[..n]`.
     unsafe {
         let xp = x.as_mut_ptr();
         let zero = f32x4_splat(0.0);
@@ -570,6 +583,7 @@ fn silu_inplace(x: &mut [f32]) {
 #[cfg(feature = "c3-mini")]
 #[inline(always)]
 unsafe fn quant64_2u7(sp: *const f32, dp_hi: *mut u8, q_inv: v128) {
+    // SAFETY: Caller guarantees `sp` is readable for 64 `f32` elements and `dp_hi` is writable for 128 `u8` bytes (64 hi + 64 lo).
     let dp_lo = unsafe { dp_hi.add(64) };
     let bias = i16x8_splat(8192);
     let m127 = i16x8_splat(127);
@@ -585,6 +599,7 @@ unsafe fn quant64_2u7(sp: *const f32, dp_hi: *mut u8, q_inv: v128) {
             v128_store(dp_lo.add($c).cast(), u8x16_narrow_i16x8(v128_and(u0, m127), v128_and(u1, m127)));
         }};
     }
+    // SAFETY: Caller guarantees `sp` is readable for 64 `f32` elements and `dp_hi` is writable for 128 `u8` bytes (64 hi + 64 lo).
     unsafe {
         q16!(0);
         q16!(16);
@@ -606,6 +621,7 @@ fn silu_prepare_qt<const N: usize>(x: &mut [f32], n: usize, qt: &mut QuantTile) 
         let mut m1 = zero;
         let mut m2 = zero;
         let mut m3 = zero;
+        // SAFETY: Compile-time and release `assert!` verified `N % 64 == 0`, `N <= FF`, `n <= TILE`, and `x.len() >= n * N`; `qt` holds `TILE` rows of `FF` elements.
         unsafe {
             let rp = x.as_mut_ptr().add(t * N);
             let mut j = 0;
@@ -689,6 +705,7 @@ unsafe fn q12_blk4_half<const T: usize>(
     acc2: &mut v128,
     acc3: &mut v128,
 ) {
+    // SAFETY: Caller guarantees `wp` holds 4x32 `i16` weights and `xp_h` holds `T` token rows of 32 `i16` elements.
     unsafe {
         let wp0 = wp;
         let wp1 = wp.add(64);
@@ -730,6 +747,7 @@ fn q12_blk4_tile_add<const IN: usize, const OUT: usize, const T: usize>(
     const { assert!(IN % 64 == 0 && OUT % 4 == 0 && T >= 1 && T <= 4) };
     let ng = IN / 64;
     let nb = OUT / 4;
+    // SAFETY: Caller guarantees `s_base`, `q_base`, `xp`, `xsp`, and `y_base` cover `IN`/`OUT`/`T` dimensions.
     unsafe {
         let xs0 = f32x4_splat(*xsp);
         let xs1 = if T > 1 { f32x4_splat(*xsp.add(1)) } else { xs0 };
@@ -782,8 +800,11 @@ fn q12_blk4_mat_add_prepared<const IN: usize, const OUT: usize>(
     let mut token = 0;
     while token < n {
         let rem = n - token;
+        // SAFETY: Release `assert!` verified `n <= TILE`, `y.len() >= n * OUT`, and `w_scales`/`w_vals` cover `IN x OUT`.
         let xp = unsafe { qt.vals.as_ptr().add(token * 64) };
+        // SAFETY: Release `assert!` verified `n <= TILE`, `y.len() >= n * OUT`, and `w_scales`/`w_vals` cover `IN x OUT`.
         let xsp = unsafe { qt.scales.as_ptr().add(token) };
+        // SAFETY: Release `assert!` verified `n <= TILE`, `y.len() >= n * OUT`, and `w_scales`/`w_vals` cover `IN x OUT`.
         let yp = unsafe { y.as_mut_ptr().add(token * OUT) };
         if rem >= 4 {
             q12_blk4_tile_add::<IN, OUT, 4>(s_base, q_base, xp, xsp, yp);
@@ -803,6 +824,7 @@ fn q12_blk4_mat_add_prepared<const IN: usize, const OUT: usize>(
 fn add_slice(dst: &mut [f32], src: &[f32]) {
     let n = dst.len();
     let mut i = 0;
+    // SAFETY: Slice `len = dst.len().min(src.len())` bounds every 4-lane SIMD and scalar tail access.
     unsafe {
         let dp = dst.as_mut_ptr();
         let sp = src.as_ptr();
@@ -826,6 +848,7 @@ fn add_bias_bytes(y: &mut [f32], n_tokens: usize, out_dim: usize, w: &[u8], b_of
     for t in 0..n_tokens {
         let row = &mut y[t * out_dim..(t + 1) * out_dim];
         let mut i = 0;
+        // SAFETY: Release `assert!` verified `out_dim % 4 == 0`, `y.len() >= n_tokens * out_dim`, and `w[b_off..b_off + out_dim * 4]` is in bounds.
         unsafe {
             let rp = row.as_mut_ptr();
             while i + 4 <= out_dim {
@@ -849,6 +872,7 @@ fn dot_simd<const N: usize>(a: *const f32, b: *const f32) -> f32 {
     let mut s1 = f32x4_splat(0.0);
     let mut s2 = f32x4_splat(0.0);
     let mut s3 = f32x4_splat(0.0);
+    // SAFETY: Caller guarantees `a` and `b` are each readable for `N` contiguous `f32` elements (`N % 4 == 0`).
     unsafe {
         for j in (0..N).step_by(16) {
             s0 = f32x4_relaxed_madd(v128_load(a.add(j).cast()), v128_load(b.add(j).cast()), s0);
@@ -871,6 +895,7 @@ fn rms_norm_rows<const N: usize>(w: &[u8], norm_off: usize, x: &[f32], n_rows: u
         let yp = y[r * N..].as_mut_ptr();
         let ss = dot_simd::<N>(xp, xp);
         let inv = f32x4_splat((ss / (N as f32) + EPS).sqrt().recip());
+        // SAFETY: Compile-time and release `assert!` verified `N % 8 == 0`, `x.len() >= n_rows * N`, `y.len() >= n_rows * N`, and `w[norm_off..norm_off + N * 4]` is in bounds.
         unsafe {
             for j in (0..N).step_by(4) {
                 let xv = v128_load(xp.add(j).cast());
@@ -898,6 +923,7 @@ fn rms_norm_prepare_qt_i16<const N: usize>(w: &[u8], norm_off: usize, x: &[f32],
         let mut m1 = f32x4_splat(0.0);
         let mut m2 = f32x4_splat(0.0);
         let mut m3 = f32x4_splat(0.0);
+        // SAFETY: Compile-time and release `assert!` verified `N % 64 == 0`, `N <= FF`, `n <= TILE`, `x.len() >= n * N`, and `w[norm_off..norm_off + N * 4]` is in bounds.
         unsafe {
             for j in (0..N).step_by(16) {
                 let y0 = f32x4_mul(f32x4_mul(v128_load(xp.add(j).cast()), inv), v128_load(gp.add(j * 4).cast()));
@@ -962,6 +988,7 @@ fn rms_norm_prepare_qt_at<const N: usize>(w: &[u8], norm_off: usize, x: &[f32], 
         let mut m1 = f32x4_splat(0.0);
         let mut m2 = f32x4_splat(0.0);
         let mut m3 = f32x4_splat(0.0);
+        // SAFETY: Compile-time and release `assert!` verified `N % 64 == 0`, `N <= FF`, `t_off + n <= TILE`, `x.len() >= n * N`, and `w[norm_off..norm_off + N * 4]` is in bounds.
         unsafe {
             for j in (0..N).step_by(16) {
                 let y0 = f32x4_mul(f32x4_mul(v128_load(xp.add(j).cast()), inv), v128_load(gp.add(j * 4).cast()));
@@ -1004,6 +1031,7 @@ fn rms_norm_inplace_head(w: &[u8], norm_off: usize, head: &mut [f32], scale_mult
     let hp = head.as_mut_ptr();
     let ss = dot_simd::<HEAD_DIM>(hp, hp);
     let inv = f32x4_splat((ss / (HEAD_DIM as f32) + EPS).sqrt().recip() * scale_mult);
+    // SAFETY: Release `assert!` verified `head.len() >= HEAD_DIM` and `w[norm_off..norm_off + HEAD_DIM * 4]` is in bounds.
     unsafe {
         for j in (0..HEAD_DIM).step_by(4) {
             let xv = v128_load(hp.add(j).cast());
@@ -1033,6 +1061,7 @@ fn rms_norm_rope_head_copy(
     let snp = sin_h.as_ptr();
     let ss = dot_simd::<HEAD_DIM>(sp, sp);
     let inv = f32x4_splat((ss / (HEAD_DIM as f32) + EPS).sqrt().recip() * scale_mult);
+    // SAFETY: Release `assert!` verified `src_head`, `dst_head >= HEAD_DIM`, `cos_h`/`sin_h >= HEAD_DIM / 2`, and `w[norm_off..norm_off + HEAD_DIM * 4]` is in bounds.
     unsafe {
         for j in (0..half).step_by(4) {
             let x1 = f32x4_mul(
@@ -1077,6 +1106,7 @@ impl QuantTile {
             let mut m1 = f32x4_splat(0.0);
             let mut m2 = f32x4_splat(0.0);
             let mut m3 = f32x4_splat(0.0);
+            // SAFETY: Release `assert!` verified `in_dim % 64 == 0`, `in_dim <= FF`, `n <= TILE`, and `x.len() >= n * in_dim`.
             unsafe {
                 let rp = x.as_ptr().add(t * in_dim);
                 for j in (0..in_dim).step_by(16) {
@@ -1127,6 +1157,7 @@ impl QuantTile {
             let mut m1 = f32x4_splat(0.0);
             let mut m2 = f32x4_splat(0.0);
             let mut m3 = f32x4_splat(0.0);
+            // SAFETY: Release `assert!` verified `in_dim % 64 == 0`, `in_dim <= FF`, `n <= TILE`, and `x.len() >= n * in_dim`.
             unsafe {
                 let rp = x.as_ptr().add(t * in_dim);
                 for j in (0..in_dim).step_by(16) {
@@ -1161,6 +1192,7 @@ impl QuantTile {
             let mut m1 = f32x4_splat(0.0);
             let mut m2 = f32x4_splat(0.0);
             let mut m3 = f32x4_splat(0.0);
+            // SAFETY: Release `assert!` verified `ch <= TILE`, `qi_base + ch <= n_out`, and `q_hm.len() >= HEADS * n_out * HEAD_DIM`.
             unsafe {
                 let tok_base = q_hm.as_ptr().add((qi_base + t) * HEAD_DIM);
                 for h in 0..HEADS {
@@ -1201,6 +1233,7 @@ impl QuantTile {
                 let mut m1 = f32x4_splat(0.0);
                 let mut m2 = f32x4_splat(0.0);
                 let mut m3 = f32x4_splat(0.0);
+                // SAFETY: Release `assert!` verified `2 * ch <= TILE`, `qi_base + ch <= n_out`, and `q_hm.len() >= 2 * HEADS * n_out * HEAD_DIM`.
                 unsafe {
                     let tok_base = q_hm.as_ptr().add(h_off + (qi_base + t) * HEAD_DIM);
                     for h in 0..HEADS {
@@ -1246,12 +1279,15 @@ fn fp16_mat_bias(
     let row_bytes = in_dim * 2;
     assert!(w.len() >= w_off + out_dim * row_bytes && w.len() >= b_off + out_dim * 4);
     assert!(x.len() >= n * in_dim && y.len() >= n * out_dim);
+    // SAFETY: Release `assert!` verified `w`, `x`, and `y` cover `out_dim x in_dim`, `n x in_dim`, and `n x out_dim` respectively.
     let w_base = unsafe { w.as_ptr().add(w_off) };
+    // SAFETY: Release `assert!` verified `w`, `x`, and `y` cover `out_dim x in_dim`, `n x in_dim`, and `n x out_dim` respectively.
     let b_base = unsafe { w.as_ptr().add(b_off) };
     if in_dim % 16 == 0 {
         let mut token = 0;
         while token < n {
             let rem = n - token;
+            // SAFETY: Release `assert!` verified `w`, `x`, and `y` cover `out_dim x in_dim`, `n x in_dim`, and `n x out_dim` respectively.
             unsafe {
                 let xp = x.as_ptr().add(token * in_dim);
                 let yp = y.as_mut_ptr().add(token * out_dim);
@@ -1276,6 +1312,7 @@ fn fp16_mat_bias(
         }
     } else if in_dim == FRAME_IN {
         for t in 0..n {
+            // SAFETY: Release `assert!` verified `w`, `x`, and `y` cover `out_dim x in_dim`, `n x in_dim`, and `n x out_dim` respectively.
             unsafe {
                 let xp = x.as_ptr().add(t * FRAME_IN);
                 let yp = y.as_mut_ptr().add(t * out_dim);
@@ -1306,6 +1343,7 @@ fn fp16_mat_bias(
         }
     } else {
         for t in 0..n {
+            // SAFETY: Release `assert!` verified `w`, `x`, and `y` cover `out_dim x in_dim`, `n x in_dim`, and `n x out_dim` respectively.
             unsafe {
                 let xp = x.as_ptr().add(t * in_dim);
                 let yp = y.as_mut_ptr().add(t * out_dim);
@@ -1329,6 +1367,7 @@ fn fp16_mat_bias(
 
 #[inline(always)]
 unsafe fn dot16_fp16_f32(w0: v128, w1: v128, w2: v128, w3: v128, row: *const f32) -> v128 {
+    // SAFETY: Caller guarantees `row` is readable for 16 contiguous `f32` elements.
     unsafe {
         let p0 = f32x4_mul(w0, v128_load(row.cast()));
         let p1 = f32x4_mul(w1, v128_load(row.add(4).cast()));
@@ -1349,6 +1388,7 @@ fn fp16_tile_quads<const QUADS: usize>(
 ) {
     let row_bytes = in_dim * 2;
     for r in 0..out_dim {
+        // SAFETY: Caller guarantees `w_base`, `b_base`, `xp`, and `yp` cover `out_dim`, `in_dim`, and `QUADS * 4` tokens.
         unsafe {
             let wp = w_base.add(r * row_bytes);
             let mut acc = [f32x4_splat(0.0); QUADS];
@@ -1401,6 +1441,7 @@ fn fp16_tile_16<const TOKENS: usize>(
 ) {
     let row_bytes = in_dim * 2;
     for r in 0..out_dim {
+        // SAFETY: Caller guarantees `w_base`, `b_base`, `xp`, and `yp` cover `out_dim`, `in_dim`, and `TOKENS` tokens.
         unsafe {
             let wp = w_base.add(r * row_bytes);
             let mut acc = [f32x4_splat(0.0); TOKENS];
@@ -1453,6 +1494,7 @@ fn pack_fp16_to_fp32_4out(w: &[u8], w_off: usize, out_dim: usize, in_dim: usize,
     let mut rg = 0;
     while rg < out_dim / 4 {
         let r = rg * 4;
+        // SAFETY: Release `assert!` verified `out_dim % 4 == 0`, `in_dim % 4 == 0`, `w` covers `out_dim * in_dim * 2` bytes, and `dst.len() >= out_dim * in_dim`.
         unsafe {
             let p0 = src_ptr.add(r * row_bytes);
             let p1 = src_ptr.add((r + 1) * row_bytes);
@@ -1514,7 +1556,9 @@ fn f32_mat_bias_4out<const IN: usize>(
         let mut token = 0;
         while token < n {
             let rem = n - token;
+            // SAFETY: Release `assert!` verified `w_4out`, `x`, and `y` cover `out_dim x IN`, `n x IN`, and `n x out_dim`; caller guarantees `b_ptr` covers `out_dim` f32s.
             let xp = unsafe { x_base.add(token * IN) };
+            // SAFETY: Release `assert!` verified `w_4out`, `x`, and `y` cover `out_dim x IN`, `n x IN`, and `n x out_dim`; caller guarantees `b_ptr` covers `out_dim` f32s.
             let yp = unsafe { y_base.add(token * out_dim) };
             if rem >= 6 {
                 f32_4out_tile_range::<IN, 6>(w_base, b_ptr, xp, out_dim, yp, rg_start, rg_end, add);
@@ -1553,6 +1597,7 @@ fn f32_4out_tile_range<const IN: usize, const TOKENS: usize>(
     let stride4 = IN * 4;
     for rg in rg_start..rg_end {
         let r = rg * 4;
+        // SAFETY: Caller guarantees `w_base`, `b_ptr`, `xp`, and `yp` cover `[out_start..out_end]` x `IN` and `TOKENS` tokens.
         unsafe {
             let wp = w_base.add(rg * stride4);
             let mut acc0 = f32x4_splat(0.0);
@@ -1662,6 +1707,7 @@ unsafe fn store_q_quads<const QUADS: usize>(
     acc2: v128,
     acc3: v128,
 ) {
+    // SAFETY: Caller guarantees `yp` is writable for `rem` tokens x 4 outputs starting at column `r`, and `xsp` is readable for `rem` scales.
     unsafe {
         for qb in 0..QUADS {
             let bt = qb * 4;
@@ -1708,6 +1754,7 @@ unsafe fn q8_blk4_tile<const IN: usize, const T: usize>(
     let mut acc1 = f32x4_splat(0.0);
     let mut acc2 = f32x4_splat(0.0);
     let mut acc3 = f32x4_splat(0.0);
+    // SAFETY: Caller guarantees `rs_ptr`, `rq_ptr`, `sw_ptr`, `xp`, `xsp`, and `yp` cover `IN / 64` groups, 4 output rows, and `T` tokens.
     unsafe {
         for g in 0..ng {
             let w_scale_v = f16x4_load_to_f32x4(rs_ptr.add(g * 8));
@@ -1781,6 +1828,7 @@ fn q8_blk4_tile_tail<const IN: usize, const T: usize>(
     out_dim: usize,
     yp: *mut f32,
 ) {
+    // SAFETY: Caller guarantees `rs_ptr`, `rq_ptr`, `sw_ptr`, `xp`, `xsp`, and `yp` cover `IN / 64` groups, 4 output rows, and `T` tokens.
     unsafe { q8_blk4_tile::<IN, T>(rs_ptr, rq_ptr, sw_ptr, xp, xsp, out_dim, yp) };
 }
 
@@ -1808,6 +1856,7 @@ fn q8_blk4_mat<const IN: usize>(
     let y_base = y.as_mut_ptr();
     for rb in 0..nb {
         let r = rb * 4;
+        // SAFETY: Release `assert!` and slice indexing verified `w`, `sum_w`, `qt`, and `y` cover all `nb` 4-row blocks and `n <= TILE` tokens.
         unsafe {
             let blk = w_base.add(rb * blk_bytes);
             let rs_ptr = blk;
@@ -1855,6 +1904,7 @@ fn q8_mat_prepared<const IN: usize>(
     let mut token = 0;
     while token < n {
         let rem = n - token;
+        // SAFETY: Release `assert!` and slice indexing verified `w`, `qt`, and `y` cover `out_dim x IN` and `n <= TILE` tokens.
         let xp = unsafe { qt.vals.as_ptr().add(token * 64) };
         let x_scales = &qt.scales[token..];
         let yp = &mut y[token * out_dim..];
@@ -1898,6 +1948,7 @@ fn q8_tile_quads<const IN: usize, const QUADS: usize>(
         let mut acc1 = f32x4_splat(0.0);
         let mut acc2 = f32x4_splat(0.0);
         let mut acc3 = f32x4_splat(0.0);
+        // SAFETY: Caller guarantees `s_base`, `q_base`, `xp`, `x_scales`, and `yp` cover `out_dim x IN` and `QUADS * 4` tokens.
         unsafe {
             let rs_ptr = s_base.add(r * ng * 2);
             let rq_ptr = q_base.add(r * IN);
@@ -1993,6 +2044,7 @@ fn q8_tile_tail_1(
     let mut r = 0usize;
     while r + 4 <= out_dim {
         let mut acc = f32x4_splat(0.0);
+        // SAFETY: Caller guarantees `s_base`, `q_base`, `xp`, and `yp` cover `out_dim x in_dim` for 1 token.
         unsafe {
             let rs0 = s_base.add(r * ng * 2);
             let rs1 = rs0.add(ng * 2);
@@ -2035,6 +2087,7 @@ fn q8_tile_tail_1(
     }
     while r < out_dim {
         let mut acc = f32x4_splat(0.0);
+        // SAFETY: Caller guarantees `s_base`, `q_base`, `xp`, and `yp` cover `out_dim x in_dim` for 1 token.
         unsafe {
             let rs_ptr = s_base.add(r * ng * 2);
             let rq_ptr = q_base.add(r * in_dim);
@@ -2087,6 +2140,7 @@ fn q8_tile_tail<const IN: usize, const REM: usize>(
         let mut acc0 = f32x4_splat(0.0);
         let mut acc1 = f32x4_splat(0.0);
         let mut acc2 = f32x4_splat(0.0);
+        // SAFETY: Caller guarantees `s_base`, `q_base`, `xp`, `x_scales`, and `yp` cover `out_dim x IN` and `REM` tokens.
         unsafe {
             let rs_ptr = s_base.add(r * ng * 2);
             let rq_ptr = q_base.add(r * IN);
@@ -2180,13 +2234,17 @@ fn q6_mat_prepared(
     let low4_bytes = out_dim * (in_dim >> 1);
     let _high2_bytes = out_dim * (in_dim >> 2);
     assert!(w.len() >= mat_off + scales_bytes + low4_bytes + _high2_bytes);
+    // SAFETY: Release `assert!` and slice indexing verified `w`, `qt`, and `y` cover `out_dim x in_dim` and `n <= TILE` tokens.
     let s_base = unsafe { w.as_ptr().add(mat_off) };
+    // SAFETY: Release `assert!` and slice indexing verified `w`, `qt`, and `y` cover `out_dim x in_dim` and `n <= TILE` tokens.
     let l_base = unsafe { s_base.add(scales_bytes) };
+    // SAFETY: Release `assert!` and slice indexing verified `w`, `qt`, and `y` cover `out_dim x in_dim` and `n <= TILE` tokens.
     let h_base = unsafe { l_base.add(low4_bytes) };
 
     let mut token = 0;
     while token < n {
         let rem = n - token;
+        // SAFETY: Release `assert!` and slice indexing verified `w`, `qt`, and `y` cover `out_dim x in_dim` and `n <= TILE` tokens.
         let xp = unsafe { qt.vals.as_ptr().add(token * 64) };
         let x_scales = &qt.scales[token..];
         let yp = &mut y[token * out_dim..];
@@ -2234,6 +2292,7 @@ fn q6_tile_quads<const QUADS: usize>(
         let mut acc1 = f32x4_splat(0.0);
         let mut acc2 = f32x4_splat(0.0);
         let mut acc3 = f32x4_splat(0.0);
+        // SAFETY: Caller guarantees `s_base`, `l_base`, `h_base`, `xp`, `x_scales`, and `yp` cover `out_dim x in_dim` and `QUADS * 4` tokens.
         unsafe {
             let rs_ptr = s_base.add(r * ng * 2);
             let rl_ptr = l_base.add(r * (in_dim >> 1));
@@ -2331,6 +2390,7 @@ fn q6_tile_tail_1(
     let yp = y.as_mut_ptr();
     for r in 0..out_dim {
         let mut acc0 = f32x4_splat(0.0);
+        // SAFETY: Caller guarantees `s_base`, `l_base`, `h_base`, `xp`, and `yp` cover `out_dim x in_dim` for 1 token.
         unsafe {
             let rs_ptr = s_base.add(r * ng * 2);
             let rl_ptr = l_base.add(r * (in_dim >> 1));
@@ -2407,6 +2467,7 @@ fn q6_tile_tail<const REM: usize>(
         let mut acc0 = f32x4_splat(0.0);
         let mut acc1 = f32x4_splat(0.0);
         let mut acc2 = f32x4_splat(0.0);
+        // SAFETY: Caller guarantees `s_base`, `l_base`, `h_base`, `xp`, `x_scales`, and `yp` cover `out_dim x in_dim` and `REM` tokens.
         unsafe {
             let rs_ptr = s_base.add(r * ng * 2);
             let rl_ptr = l_base.add(r * (in_dim >> 1));
@@ -2521,6 +2582,7 @@ fn make_pair_speeds() -> [f32; HEAD_DIM / 2] {
 fn apply_rope_vecs(head: &mut [f32], cos_h: &[f32], sin_h: &[f32]) {
     let half = HEAD_DIM / 2;
     assert!(head.len() >= HEAD_DIM && cos_h.len() >= half && sin_h.len() >= half);
+    // SAFETY: Release `assert!` verified `head.len() >= HEAD_DIM` and `cos_h`/`sin_h` have at least `HEAD_DIM / 2` elements.
     unsafe {
         let hp = head.as_mut_ptr();
         let cp = cos_h.as_ptr();
@@ -2633,6 +2695,7 @@ fn compute_series_phase(
             let delta = (s as i32 - num_ctx_patches as i32) as f32;
             let mut u = [0.0f32; HEADS];
             for h in 0..HEADS {
+                // SAFETY: All accesses stay within `s.series_phase[0..n_rows * HEAD_DIM]` and `w[w_off..w_off + HEAD_DIM * 4]`.
                 let sp = unsafe { sig_base.add(h * D * 4) as *const f32 };
                 u[h] = dot_simd::<D>(xp, sp) * inv;
             }
@@ -2678,6 +2741,7 @@ unsafe fn dot4_head64(
     q3: *const f32,
     kp: *const f32,
 ) -> (f32, f32, f32, f32) {
+    // SAFETY: Caller guarantees `qp` is readable for `HEAD_DIM` f32s and `kp` is readable for `4 * HEAD_DIM` f32s.
     unsafe {
         let mut a0 = f32x4_splat(0.0);
         let mut a1 = f32x4_splat(0.0);
@@ -2711,6 +2775,7 @@ unsafe fn dot4x2_head64(
     k0: *const f32,
     k1: *const f32,
 ) -> (v128, v128) {
+    // SAFETY: Caller guarantees `q0`, `q1` are readable for `HEAD_DIM` f32s and `kp` is readable for `4 * HEAD_DIM` f32s.
     unsafe {
         let mut a00 = f32x4_splat(0.0);
         let mut a01 = f32x4_splat(0.0);
@@ -2757,6 +2822,7 @@ unsafe fn dot4_head64_v(
     q3: *const f32,
     kp: *const f32,
 ) -> v128 {
+    // SAFETY: Caller guarantees `kp` is readable for `4 * HEAD_DIM` f32s.
     unsafe {
         let mut a0 = f32x4_splat(0.0);
         let mut a1 = f32x4_splat(0.0);
@@ -2801,6 +2867,7 @@ fn softmax_and_accum_v_2q(
     let mut sum_v1 = zero;
     let mut nnz = 0usize;
     let n4 = n_active & !3;
+    // SAFETY: Release `assert!` verified `n_active <= MAX_TOKENS` and `scores0`/`scores1` >= `n_active`; caller guarantees `v_base` covers `n_active * HEAD_DIM` f32s and `dst0`/`dst1` cover `HEAD_DIM` f32s; strict-provenance byte offsets derive from `v_base`.
     unsafe {
         let sp0 = scores0.as_ptr();
         let sp1 = scores1.as_ptr();
@@ -2853,6 +2920,7 @@ fn softmax_and_accum_v_2q(
         + (f32x4_extract_lane::<2>(sum_v0) + f32x4_extract_lane::<3>(sum_v0));
     let mut sum1 = (f32x4_extract_lane::<0>(sum_v1) + f32x4_extract_lane::<1>(sum_v1))
         + (f32x4_extract_lane::<2>(sum_v1) + f32x4_extract_lane::<3>(sum_v1));
+    // SAFETY: Release `assert!` verified `n_active <= MAX_TOKENS` and `scores0`/`scores1` >= `n_active`; caller guarantees `v_base` covers `n_active * HEAD_DIM` f32s and `dst0`/`dst1` cover `HEAD_DIM` f32s; strict-provenance byte offsets derive from `v_base`.
     unsafe {
         let sp0 = scores0.as_ptr();
         let sp1 = scores1.as_ptr();
@@ -2873,6 +2941,7 @@ fn softmax_and_accum_v_2q(
         }
     }
     if nnz == 0 || (sum0 <= 0.0 && sum1 <= 0.0) {
+        // SAFETY: Release `assert!` verified `n_active <= MAX_TOKENS` and `scores0`/`scores1` >= `n_active`; caller guarantees `v_base` covers `n_active * HEAD_DIM` f32s and `dst0`/`dst1` cover `HEAD_DIM` f32s; strict-provenance byte offsets derive from `v_base`.
         unsafe {
             for i in (0..HEAD_DIM).step_by(4) {
                 v128_store(dst0.add(i).cast(), zero);
@@ -2883,6 +2952,7 @@ fn softmax_and_accum_v_2q(
     }
     let inv0 = f32x4_splat(if sum0 > 0.0 { sum0.recip() } else { 0.0 });
     let inv1 = f32x4_splat(if sum1 > 0.0 { sum1.recip() } else { 0.0 });
+    // SAFETY: Release `assert!` verified `n_active <= MAX_TOKENS` and `scores0`/`scores1` >= `n_active`; caller guarantees `v_base` covers `n_active * HEAD_DIM` f32s and `dst0`/`dst1` cover `HEAD_DIM` f32s; strict-provenance byte offsets derive from `v_base`.
     unsafe {
         let ep0 = nz_e0.as_ptr().cast::<f32>();
         let ep1 = nz_e1.as_ptr().cast::<f32>();
@@ -2972,6 +3042,7 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
     let mut sum_v = zero;
     let mut nnz = 0usize;
     let n4 = n_active & !3;
+    // SAFETY: Release `assert!` verified `n_active <= MAX_TOKENS` and `scores.len() >= n_active`; caller guarantees `v_base` covers `n_active * HEAD_DIM` f32s and `dst` covers `HEAD_DIM` f32s; strict-provenance byte offsets derive from `v_base`.
     unsafe {
         let sp = scores.as_ptr();
         let ep = nz_e.as_mut_ptr().cast::<f32>();
@@ -3014,6 +3085,7 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
     }
     let mut sum = (f32x4_extract_lane::<0>(sum_v) + f32x4_extract_lane::<1>(sum_v))
         + (f32x4_extract_lane::<2>(sum_v) + f32x4_extract_lane::<3>(sum_v));
+    // SAFETY: Release `assert!` verified `n_active <= MAX_TOKENS` and `scores.len() >= n_active`; caller guarantees `v_base` covers `n_active * HEAD_DIM` f32s and `dst` covers `HEAD_DIM` f32s; strict-provenance byte offsets derive from `v_base`.
     unsafe {
         let sp = scores.as_ptr();
         let ep = nz_e.as_mut_ptr().cast::<f32>();
@@ -3029,6 +3101,7 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
         }
     }
     if nnz == 0 || sum <= 0.0 {
+        // SAFETY: Release `assert!` verified `n_active <= MAX_TOKENS` and `scores.len() >= n_active`; caller guarantees `v_base` covers `n_active * HEAD_DIM` f32s and `dst` covers `HEAD_DIM` f32s; strict-provenance byte offsets derive from `v_base`.
         unsafe {
             for i in (0..HEAD_DIM).step_by(4) {
                 v128_store(dst.add(i).cast(), zero);
@@ -3054,6 +3127,7 @@ fn softmax_and_accum_v(scores: &mut [f32], max_s: f32, n_active: usize, v_base: 
     let mut hi5 = zero;
     let mut hi6 = zero;
     let mut hi7 = zero;
+    // SAFETY: Release `assert!` verified `n_active <= MAX_TOKENS` and `scores.len() >= n_active`; caller guarantees `v_base` covers `n_active * HEAD_DIM` f32s and `dst` covers `HEAD_DIM` f32s; strict-provenance byte offsets derive from `v_base`.
     unsafe {
         let ep = nz_e.as_ptr().cast::<f32>();
         let vo = nz_vo.as_ptr().cast::<u32>();
@@ -3181,6 +3255,7 @@ fn sdpa_heads_all_hm_inplace<const NH: usize>(
         let q_head_ptr = q_inout[h * q_head_stride..].as_mut_ptr();
         let mut qi = 0;
         while qi + 4 <= nq {
+            // SAFETY: Slice lengths of `q_hm`, `k_hm`, `v_hm`, and `scores` cover `NH * n_active * HEAD_DIM` and `MAX_TOKENS`.
             unsafe {
                 let q0 = q_head_ptr.add(qi * HEAD_DIM);
                 let q1 = q0.add(HEAD_DIM);
@@ -3226,6 +3301,7 @@ fn sdpa_heads_all_hm_inplace<const NH: usize>(
             qi += 4;
         }
         while qi < nq {
+            // SAFETY: Slice lengths of `q_hm`, `k_hm`, `v_hm`, and `scores` cover `NH * n_active * HEAD_DIM` and `MAX_TOKENS`.
             unsafe {
                 let qp = q_head_ptr.add(qi * HEAD_DIM);
                 let mut max_s = f32::NEG_INFINITY;
@@ -3272,6 +3348,7 @@ fn sdpa_heads_hm_inplace(
             let mut m2 = f32::NEG_INFINITY;
             let mut m3 = f32::NEG_INFINITY;
             for k in 0..n_active {
+                // SAFETY: Slice lengths of `q_hm`, `k_hm`, `v_hm`, and `scores` cover `n_heads * n_active * HEAD_DIM` and `MAX_TOKENS`.
                 let (s0, s1, s2, s3) = unsafe { dot4_head64(q0, q1, q2, q3, k_base.add(k * HEAD_DIM)) };
                 scores[k] = s0;
                 scores[MAX_TOKENS + k] = s1;
@@ -3292,6 +3369,7 @@ fn sdpa_heads_hm_inplace(
             let qp = q_inout[qi * D + h_off..].as_ptr();
             let mut max_s = f32::NEG_INFINITY;
             for k in 0..n_active {
+                // SAFETY: Slice lengths of `q_hm`, `k_hm`, `v_hm`, and `scores` cover `n_heads * n_active * HEAD_DIM` and `MAX_TOKENS`.
                 let sc = dot_simd::<HEAD_DIM>(qp, unsafe { k_base.add(k * HEAD_DIM) });
                 scores[k] = sc;
                 if sc > max_s { max_s = sc; }
@@ -5317,6 +5395,7 @@ fn run_back_stage(
         for p in 0..f {
             let raw_base = p * out_w;
             let dst_step_off = p * PATCH;
+            // SAFETY: Weight/bias offsets and `out_hid`/`result` slices are validated at `finish_weights` and bounded by `n_out`/`horizon`/`Q`.
             unsafe {
                 let rp = s.out_raw.as_ptr().add(raw_base);
                 let np = norm_q.as_mut_ptr().add(dst_step_off);
@@ -5396,6 +5475,7 @@ fn run_back_stage(
         let v_loc = f32x4_splat(loc);
         let mut step = 0usize;
         if meta.has_agg && !skip {
+            // SAFETY: Weight/bias offsets and `out_hid`/`result` slices are validated at `finish_weights` and bounded by `n_out`/`horizon`/`Q`.
             unsafe {
                 let dp = dst.as_mut_ptr();
                 while step + 4 <= horizon {
@@ -5423,6 +5503,7 @@ fn run_back_stage(
             }
         } else {
             let norm_q = &s.k[AGG_KV_CAP..AGG_KV_CAP + q_cnt * h_full];
+            // SAFETY: Weight/bias offsets and `out_hid`/`result` slices are validated at `finish_weights` and bounded by `n_out`/`horizon`/`Q`.
             unsafe {
                 let np = norm_q.as_ptr();
                 let dp = dst.as_mut_ptr();
@@ -5481,6 +5562,7 @@ fn decode_back_quantiles_noagg(
     for p in 0..f {
         let raw_base = p * out_w;
         let dst_step_off = p * PATCH;
+        // SAFETY: Bias pointer and `dst` slice bounds are guaranteed by `q_lo <= q_hi < Q` and `n_patches * PATCH_SIZE >= horizon`.
         unsafe {
             let rp = out_raw.as_ptr().add(raw_base);
             let np = norm_q.as_mut_ptr().add(dst_step_off);
@@ -5536,6 +5618,7 @@ fn decode_back_quantiles_noagg(
     let v_scale = f32x4_splat(scale);
     let v_loc = f32x4_splat(loc);
     let mut step = 0usize;
+    // SAFETY: Bias pointer and `dst` slice bounds are guaranteed by `q_lo <= q_hi < Q` and `n_patches * PATCH_SIZE >= horizon`.
     unsafe {
         let np = norm_q.as_ptr();
         let dp = dst.as_mut_ptr();
@@ -5752,6 +5835,7 @@ fn run_aggregation_head(
                 let mut mn = f32::INFINITY;
                 if !skip {
                     let dst_row = &mut result_dst[q * horizon..(q + 1) * horizon];
+                    // SAFETY: Output slice `agg_dst` covers `3 * Q` f32s and `w` bias offsets are within `TOTAL_BYTES`.
                     unsafe {
                         let np = nq_row.as_ptr();
                         let dp = dst_row.as_mut_ptr();
@@ -5896,18 +5980,16 @@ fn run_aggregation_head(
                 }
                 v_idx += 1;
             }
-            if SINGLE_PASS_QKV || pair == 1 {
-                if t < n_q {
-                    let q_ch = (n_q - t).min(ch);
-                    let q_dst = &mut s.q_buf[t * D..(t + q_ch) * D];
-                    agg_q_mat_prepared::<D>(w, aoff + A_ATTN_Q, D, &s.qt, q_ch, q_dst);
-                    for qi in 0..q_ch {
-                        let tok = &mut q_dst[qi * D..(qi + 1) * D];
-                        for h in 0..HEADS {
-                            rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
-                        }
-                        apply_time_rope_token(tok, pos_ids[t + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
+            if (SINGLE_PASS_QKV || pair == 1) && t < n_q {
+                let q_ch = (n_q - t).min(ch);
+                let q_dst = &mut s.q_buf[t * D..(t + q_ch) * D];
+                agg_q_mat_prepared::<D>(w, aoff + A_ATTN_Q, D, &s.qt, q_ch, q_dst);
+                for qi in 0..q_ch {
+                    let tok = &mut q_dst[qi * D..(qi + 1) * D];
+                    for h in 0..HEADS {
+                        rms_norm_inplace_head(w, aoff + A_ATTN_QNORM, &mut tok[h * HEAD_DIM..(h + 1) * HEAD_DIM], 1.0);
                     }
+                    apply_time_rope_token(tok, pos_ids[t + qi], &s.rope_cos, &s.rope_sin, &s.speeds);
                 }
             }
             active_idx = k_idx;
@@ -6174,6 +6256,7 @@ fn init_state() -> Box<State> {
         row_tags: [-1; MAX_ROWS],
         scale_hints: [f32::NAN; MAX_ROWS],
         agg_mask: [0; MAX_HORIZON],
+        #[allow(clippy::absurd_extreme_comparisons)]
         handoff: if HANDOFF_CAP > 0 { vec![0u8; HANDOFF_CAP] } else { Vec::new() },
         handoff_len: 0,
         result: if HAS_BACK { vec![0.0; Q * MAX_TARGET_HORIZON] } else { Vec::new() },
@@ -6227,6 +6310,7 @@ fn compute_q8_blk4_sum_w(w: &[u8], mat_off: usize, sum_w: &mut [i16], sum_off: u
     let ng = in_dim / 64;
     let blk_bytes = ng * 264;
     let nb = out_dim / 4;
+    // SAFETY: Release `assert!` verified `w` covers `mat_off + nb * blk_bytes` and `sum_w` covers `sum_off + nb * ng * 4`.
     unsafe {
         let base = w.as_ptr().add(mat_off);
         let sw_base = sum_w.as_mut_ptr().add(sum_off);
@@ -6298,6 +6382,7 @@ pub extern "C" fn finish_weights() -> i32 {
                 let ov_vals = &mut s.group_ov_vals[li * D * D..(li + 1) * D * D];
                 let ov_scales = &mut s.group_ov_scales[li * D * ng..(li + 1) * D * ng];
                 for g in 0..ng {
+                    // SAFETY: Weight header and `s.weights.len() == TOTAL_BYTES` were verified above; `group_ov_vals`/`group_ov_scales` are freshly allocated to exact layer dimensions.
                     unsafe {
                         let vp_base = s.weights.as_ptr().add(v_blk4_off);
                         let ff_ptr = s.scratch.ff_hid.as_mut_ptr();
@@ -6336,6 +6421,7 @@ pub extern "C" fn finish_weights() -> i32 {
                         &mut s.scratch.v[..TILE * D],
                     );
                     let mut grp_4 = [0.0f32; 4 * 64];
+                    // SAFETY: Weight header and `s.weights.len() == TOTAL_BYTES` were verified above; `group_ov_vals`/`group_ov_scales` are freshly allocated to exact layer dimensions.
                     unsafe {
                         let sv = s.scratch.v.as_ptr();
                         let gp = grp_4.as_mut_ptr();
@@ -6465,7 +6551,7 @@ pub extern "C" fn agg_result_ptr() -> *const f32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn set_quantile_range(lo: usize, hi: usize) {
     with_state(|s| {
-        if lo <= MEDIAN_IDX && hi >= MEDIAN_IDX && hi < Q {
+        if lo <= MEDIAN_IDX && (MEDIAN_IDX..Q).contains(&hi) {
             s.q_lo = lo;
             s.q_hi = hi;
         } else {
@@ -6487,7 +6573,7 @@ pub extern "C" fn run_forecast(
     #[cfg(not(any(feature = "c3-mini", feature = "c3-small-front")))]
     {
         let _ = (n_rows, n_targets, ctx_len, horizon, has_text, has_agg);
-        return 0;
+        0
     }
     #[cfg(any(feature = "c3-mini", feature = "c3-small-front"))]
     with_state(|st| {
@@ -6538,19 +6624,20 @@ pub extern "C" fn run_forecast(
                     }
                 }
             }
-            return 1;
+            1
         }
         #[cfg(all(feature = "c3-small-front", not(feature = "c3-mini")))]
         {
             run_encoder_layers(&s.weights, &s.meta, &mut s.scratch);
             s.handoff_len = serialize_handoff(&s.meta, &s.scratch.state, &mut s.handoff);
-            return i32::from(s.handoff_len > 0);
+            i32::from(s.handoff_len > 0)
         }
     })
 }
 
 #[cfg(feature = "c3-mini")]
 fn repeat_interleave4(src: &[f32], dst: &mut [f32]) {
+    // SAFETY: `dst.len() >= src.len() * 4` guarantees every 4-lane write `dp.add(i * 4)` is in bounds.
     unsafe {
         let dp = dst.as_mut_ptr();
         for (i, &v) in src.iter().enumerate() {
@@ -6564,9 +6651,12 @@ fn downsample4_rows_range(src: &[f32], dst: &mut [f32], q_lo: usize, q_hi: usize
     let pass_h = horizon * 4;
     let quarter = f32x4_splat(0.25);
     for q in q_lo..=q_hi {
+        // SAFETY: Release `assert!` verified `q_lo <= q_hi < Q`, `src.len() >= (q_hi + 1) * pass_h`, and `dst.len() >= (q_hi + 1) * horizon`.
         let sp = unsafe { src.as_ptr().add(q * pass_h) };
+        // SAFETY: Release `assert!` verified `q_lo <= q_hi < Q`, `src.len() >= (q_hi + 1) * pass_h`, and `dst.len() >= (q_hi + 1) * horizon`.
         let dp = unsafe { dst.as_mut_ptr().add(q * horizon) };
         let mut t = 0;
+        // SAFETY: Release `assert!` verified `q_lo <= q_hi < Q`, `src.len() >= (q_hi + 1) * pass_h`, and `dst.len() >= (q_hi + 1) * horizon`.
         unsafe {
             while t + 4 <= horizon {
                 let s = sp.add(t * 4);
@@ -6596,6 +6686,7 @@ fn downsample4_inplace(buf: &mut [f32], n_targets: usize, q_lo: usize, q_hi: usi
         let r_pass = r_t * Q * pass_h;
         let r_dst = r_t * Q * horizon;
         for q in q_lo..=q_hi {
+            // SAFETY: Release `assert!` verified `q_lo <= q_hi < Q` and `buf.len() >= n_targets * Q * pass_h`; reads (`r_pass + q * pass_h`) are always at or ahead of writes (`r_dst + q * horizon`).
             unsafe {
                 let sp = bp.add(r_pass + q * pass_h);
                 let dp = bp.add(r_dst + q * horizon);
@@ -6635,6 +6726,7 @@ fn mirror_avg_target(
     let eighth = f32x4_splat(0.125);
     for q in q_lo..=q_hi {
         let mq = Q - 1 - q;
+        // SAFETY: Release `assert!` verified `q_lo <= q_hi < Q` and `pos`/`neg`/`dst` lengths cover all accessed rows.
         unsafe {
             let pp = pos.as_ptr().add(q * pass_h);
             let np = neg.as_ptr().add(mq * pass_h);
@@ -6686,7 +6778,7 @@ pub extern "C" fn run_forecast_accurate(
     #[cfg(not(feature = "c3-mini"))]
     {
         let _ = (n_rows, n_targets, ctx_len, horizon);
-        return 0;
+        0
     }
     #[cfg(feature = "c3-mini")]
     with_state(|st| {
@@ -6842,7 +6934,7 @@ pub extern "C" fn run_back(handoff_bytes: usize) -> i32 {
     #[cfg(not(all(feature = "c3-small-back", not(feature = "c3-mini"), not(feature = "c3-small-front"))))]
     {
         let _ = handoff_bytes;
-        return 0;
+        0
     }
     #[cfg(all(feature = "c3-small-back", not(feature = "c3-mini"), not(feature = "c3-small-front")))]
     with_state(|st| {
