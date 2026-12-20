@@ -476,20 +476,9 @@ def write_encoder_layer(dst, t, idx: int, blk4: bool = False):
     w_q8(dst, wo[:, order])
 
 
-def write_back(dst, t, d_model: int, agg_q6: bool, io_inner_q8: bool = False, blk4: bool = False):
-    qfn = write_q6_g64 if agg_q6 else write_q8_g64
-    w_inner = (lambda d, a: write_q8_g64(d, a, blk4=blk4)) if io_inner_q8 else write_f16
+def write_agg_head(dst, t, d_model: int, agg_q6: bool, blk4: bool = False):
+    qfn = write_q6_g64 if agg_q6 else (lambda d, a, pad_cols=None: write_q8_g64(d, a, pad_cols=pad_cols, blk4=blk4))
     pad_tok = d_model + 64  # D + 17 padded up to multiple of 64
-    # encoder.final_layer_norm
-    write_f32(dst, t.get_tensor('encoder.final_layer_norm.weight'))
-    # output_patch_embedding (output & residual always lossless native FP16)
-    w_inner(dst, t.get_tensor('output_patch_embedding.hidden_layer.weight'))
-    write_f32(dst, t.get_tensor('output_patch_embedding.hidden_layer.bias'))
-    write_f16(dst, t.get_tensor('output_patch_embedding.output_layer.weight'))
-    write_f32(dst, t.get_tensor('output_patch_embedding.output_layer.bias'))
-    write_f16(dst, t.get_tensor('output_patch_embedding.residual_layer.weight'))
-    write_f32(dst, t.get_tensor('output_patch_embedding.residual_layer.bias'))
-    # aggregation_head
     qfn(dst, t.get_tensor('aggregation_head.token_block.hidden_layer.weight'), pad_cols=pad_tok)
     write_f32(dst, t.get_tensor('aggregation_head.token_block.hidden_layer.bias'))
     qfn(dst, t.get_tensor('aggregation_head.token_block.output_layer.weight'))
@@ -523,6 +512,21 @@ def write_back(dst, t, d_model: int, agg_q6: bool, io_inner_q8: bool = False, bl
     write_f32(dst, t.get_tensor('aggregation_head.output_block.residual_layer.bias'))
 
 
+def write_back(dst, t, d_model: int, agg_q6: bool, io_inner_q8: bool = False, blk4: bool = False):
+    w_inner = (lambda d, a: write_q8_g64(d, a, blk4=blk4)) if io_inner_q8 else write_f16
+    # encoder.final_layer_norm
+    write_f32(dst, t.get_tensor('encoder.final_layer_norm.weight'))
+    # output_patch_embedding (output & residual always lossless native FP16)
+    w_inner(dst, t.get_tensor('output_patch_embedding.hidden_layer.weight'))
+    write_f32(dst, t.get_tensor('output_patch_embedding.hidden_layer.bias'))
+    write_f16(dst, t.get_tensor('output_patch_embedding.output_layer.weight'))
+    write_f32(dst, t.get_tensor('output_patch_embedding.output_layer.bias'))
+    write_f16(dst, t.get_tensor('output_patch_embedding.residual_layer.weight'))
+    write_f32(dst, t.get_tensor('output_patch_embedding.residual_layer.bias'))
+    # aggregation_head
+    write_agg_head(dst, t, d_model, agg_q6=agg_q6)
+
+
 VARIANTS = {
     'mini':        {'size': 'mini',  'id': 1, 'd_model': 512, 'layers': range(0, 6),  'front': True,  'back': True,  'agg_q6': True,  'io_inner_q8': True,  'meta_file': 'artifact-c3-mini.json'},
     'small-front': {'size': 'small', 'id': 2, 'd_model': 768, 'layers': range(0, 7),  'front': True,  'back': False, 'agg_q6': False, 'io_inner_q8': False, 'meta_file': 'artifact-c3-small-front.json'},
@@ -537,6 +541,11 @@ def pack_variant(name: str):
     out_dir = ROOT / '.cache/artifacts/chronos-3'
     out_dir.mkdir(parents=True, exist_ok=True)
     recipe_name = os.environ.get('C3_SMALL_1W_RECIPE', 'v6_fwht_wo_q6')
+    core_size = None
+    core_sha = None
+    agg_offset = None
+    agg_size = None
+    agg_sha = None
     with tempfile.NamedTemporaryFile(dir=out_dir, prefix=f'.{name}-', delete=False) as dst:
         tmp = Path(dst.name)
         try:
@@ -546,6 +555,16 @@ def pack_variant(name: str):
                 dst.write(np.asarray([v['id'], hdr_flags], dtype='<u4').tobytes())
                 if v['id'] == 4:
                     write_small_1w(dst, t, recipe_name)
+                    dst.flush()
+                    core_size = dst.tell()
+                    # Append self-contained C3EDGE01 VARIANT_ID=5 (Q8 aggregation head) in the same R2 object
+                    # so c3-small-1w and c3-small-agg load their own slices via R2 range requests.
+                    agg_offset = core_size
+                    dst.write(b'C3EDGE01')
+                    dst.write(np.asarray([5, 0], dtype='<u4').tobytes())
+                    write_agg_head(dst, t, v['d_model'], agg_q6=False, blk4=True)
+                    dst.flush()
+                    agg_size = dst.tell() - agg_offset
                 else:
                     blk4 = v['id'] == 1
                     if v['front']:
@@ -556,15 +575,32 @@ def pack_variant(name: str):
                         write_back(dst, t, v['d_model'], agg_q6=v['agg_q6'], io_inner_q8=v['io_inner_q8'], blk4=blk4)
             dst.close()
             digest = sha256_file(tmp)
+            if v['id'] == 4:
+                with tmp.open('rb') as f:
+                    h_core = hashlib.sha256()
+                    rem = core_size
+                    while rem > 0:
+                        chunk = f.read(min(1 << 20, rem))
+                        h_core.update(chunk)
+                        rem -= len(chunk)
+                    core_sha = h_core.hexdigest()
+                    h_agg = hashlib.sha256()
+                    rem = agg_size
+                    while rem > 0:
+                        chunk = f.read(min(1 << 20, rem))
+                        h_agg.update(chunk)
+                        rem -= len(chunk)
+                    agg_sha = h_agg.hexdigest()
             final = out_dir / f'{digest}.bin'
             os.replace(tmp, final)
         finally:
             if tmp.exists():
                 tmp.unlink()
+    total_size = final.stat().st_size
     meta = {
         'key': f'chronos-3/{digest}.bin',
-        'sha256': digest,
-        'size': final.stat().st_size,
+        'sha256': core_sha if core_sha is not None else digest,
+        'size': core_size if core_size is not None else total_size,
         'variant': name,
         'variantId': v['id'],
         'model': LOCK[v['size']]['repo'],
@@ -577,10 +613,25 @@ def pack_variant(name: str):
         'aggQ6': v['agg_q6'],
         'ioInnerQ8': v['io_inner_q8'],
     }
+    if v['id'] == 4:
+        meta['rangeOffset'] = 0
+        meta['totalSize'] = total_size
+        meta['totalSha256'] = digest
+        meta['aggVariantId'] = 5
+        meta['aggOffset'] = agg_offset
+        meta['aggSize'] = agg_size
+        meta['aggSha256'] = agg_sha
     gen = ROOT / 'worker/generated'
     gen.mkdir(parents=True, exist_ok=True)
     (gen / v['meta_file']).write_text(json.dumps(meta, indent=2) + '\n')
-    print(f'{name:<12}: {meta["size"]:>11,} B ({meta["size"]/1e6:5.2f} MB) | sha256={digest[:16]}... -> worker/generated/{v["meta_file"]}')
+    if v['id'] == 4:
+        print(
+            f'{name:<12}: core={core_size:>11,} B ({core_size/1e6:5.2f} MB) + '
+            f'agg={agg_size:>10,} B ({agg_size/1e6:5.2f} MB) = {total_size:>11,} B ({total_size/1e6:5.2f} MB) | '
+            f'key={digest[:16]}... -> worker/generated/{v["meta_file"]}'
+        )
+    else:
+        print(f'{name:<12}: {meta["size"]:>11,} B ({meta["size"]/1e6:5.2f} MB) | sha256={digest[:16]}... -> worker/generated/{v["meta_file"]}')
     return meta
 
 

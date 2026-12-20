@@ -6,6 +6,7 @@ import {
   createChronos3Worker,
   createChronos3FrontWorker,
   createChronos3BackWorker,
+  createChronos3AggWorker,
   QUANTILES_103,
   WORKERS_AI_EMBED_MODEL,
 } from '../worker/chronos3-handler.mjs';
@@ -686,4 +687,86 @@ test('Chronos-3 small 2-Worker handles MAX_ROW_TOKENS=768, sparse/null covariate
   const bLin3 = Number(rSmallAccNoUp.headers.get('x-chronos-back-linear-bytes'));
   assert.ok(fLin3 > 0 && fLin3 < 96_000_000);
   assert.ok(bLin3 > 0 && bLin3 < 96_000_000);
+});
+
+test('Chronos-3 small-1w + lazy small-agg sidecar enforce ABI, R2 byte-range loading, and 501 guard', async () => {
+  const aggWasmPath = new URL('../worker/generated/engine-c3-small-agg.wasm', import.meta.url);
+  const w1WasmPath = new URL('../worker/generated/engine-c3-small-1w.wasm', import.meta.url);
+  if (!existsSync(aggWasmPath) || !existsSync(w1WasmPath)) {
+    return;
+  }
+  const aggMod = await WebAssembly.compile(await fs.readFile(aggWasmPath));
+  const {exports: aggExp} = new WebAssembly.Instance(aggMod);
+  assert.equal(aggExp.variant_id(), 5);
+  assert.equal(aggExp.expected_weight_bytes(), 23_607_112);
+  assert.equal(aggExp.reserve_weights(1024), 0, 'wrong size must be rejected');
+  assert.equal(aggExp.run_agg(16), 0, 'uninitialized run_agg must return 0');
+
+  const w1Mod = await WebAssembly.compile(await fs.readFile(w1WasmPath));
+  const {exports: w1Exp} = new WebAssembly.Instance(w1Mod);
+  assert.equal(w1Exp.variant_id(), 4);
+  assert.equal(w1Exp.expected_weight_bytes(), 0);
+  assert.equal(w1Exp.reserve_weights(90_000_000), 0, 'oversize weight reserve must be rejected');
+
+  // Standalone c3-small-1w without CHRONOS_AGG returns 501 before loading weights
+  const fakeMeta = {
+    key: `chronos-3/${'a'.repeat(64)}.bin`,
+    sha256: 'b'.repeat(64),
+    size: 86_066_320,
+    variant: 'small-1w',
+    variantId: 4,
+    model: 'amazon/chronos-3-small',
+    format: 'C3EDGE01',
+    rangeOffset: 0,
+    totalSize: 109_673_432,
+    totalSha256: 'a'.repeat(64),
+    aggVariantId: 5,
+    aggOffset: 86_066_320,
+    aggSize: 23_607_112,
+    aggSha256: 'c'.repeat(64),
+  };
+  const w1Standalone = createChronos3Worker(w1Mod, fakeMeta);
+  const r501 = await w1Standalone.fetch(
+    new Request('http://localhost/forecast', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({history: [1, 2, 3, 4], horizon: 4, aggregation: true}),
+    }),
+    neverLoadEnv,
+    ctx,
+  );
+  assert.equal(r501.status, 501);
+
+  // Sidecar worker validates /agg method, path, magic, and passes exact R2 range {offset, length}
+  const aggWorker = createChronos3AggWorker(aggMod, fakeMeta);
+  const r404 = await aggWorker.fetch(new Request('http://localhost/nope', {method: 'POST'}), neverLoadEnv, ctx);
+  assert.equal(r404.status, 404);
+  const rBadMagic = await aggWorker.fetch(
+    new Request('http://localhost/agg', {method: 'POST', body: new Uint8Array(24)}),
+    neverLoadEnv,
+    ctx,
+  );
+  assert.equal(rBadMagic.status, 400);
+
+  let seenRange = null;
+  const mockR2Env = {
+    ARTIFACTS: {
+      async get(key, opts) {
+        seenRange = {key, range: opts?.range ?? null};
+        return null; // triggers 503 after verifying exact range args
+      },
+    },
+  };
+  const validHdr = new Uint8Array(24);
+  validHdr.set(new TextEncoder().encode('C3AGG001'), 0);
+  const r503 = await aggWorker.fetch(
+    new Request('http://localhost/agg', {method: 'POST', body: validHdr}),
+    mockR2Env,
+    ctx,
+  );
+  assert.equal(r503.status, 503);
+  assert.deepEqual(seenRange, {
+    key: fakeMeta.key,
+    range: {offset: fakeMeta.aggOffset, length: fakeMeta.aggSize},
+  });
 });

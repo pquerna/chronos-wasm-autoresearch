@@ -1728,6 +1728,7 @@ pub fn run_back_stage_1w(
     q_lo: usize,
     q_hi: usize,
     result_out: &mut [f32],
+    mut agg_handoff: Option<(&[u8], &mut Vec<u8>)>,
 ) {
     let f = meta.num_out_patches;
     let horizon = meta.horizon;
@@ -1737,6 +1738,16 @@ pub fn run_back_stage_1w(
     let out_w = q_cnt * PATCH;
     let med_rel = MEDIAN_IDX - q_lo;
     let row_off = q_lo * PATCH;
+    let mask_padded = (horizon + 3) & !3;
+
+    if let Some((_, ref mut buf)) = agg_handoff {
+        let per_target = 16 + mask_padded + 3 * Q * 4 + f * D * 4;
+        buf.clear();
+        buf.reserve(16 + n_targets * per_target);
+        buf.extend_from_slice(b"C3AGG001");
+        buf.extend_from_slice(&(n_targets as u32).to_le_bytes());
+        buf.extend_from_slice(&(horizon as u32).to_le_bytes());
+    }
 
     for r in 0..n_targets {
         rms_norm_rows::<D>(
@@ -1842,6 +1853,71 @@ pub fn run_back_stage_1w(
         let loc = meta.loc[r];
         let scale = meta.scale[r];
         let skip = meta.skip[r] != 0;
+
+        // If aggregation was requested, serialize compact `C3AGG001` record for the lazy `c3-small-agg` sidecar.
+        if let Some((agg_mask, ref mut buf)) = agg_handoff {
+            debug_assert!(q_lo == 0 && q_hi == Q - 1);
+            let fut_cov_mask = &meta.fut_cov_mask[r * horizon..(r + 1) * horizon];
+            let mut eff_mask = [0u8; MAX_HORIZON];
+            let mut num_steps = 0u32;
+            for t in 0..horizon {
+                if agg_mask[t] != 0 && fut_cov_mask[t] == 0 {
+                    eff_mask[t] = 1;
+                    num_steps += 1;
+                }
+            }
+            let ns_f = (num_steps.max(1)) as f32;
+            let mut per_mean = [0.0f32; Q];
+            let mut per_max = [0.0f32; Q];
+            let mut per_min = [0.0f32; Q];
+            for q in 0..Q {
+                let nq_row = &norm_q[q * h_full..q * h_full + horizon];
+                if num_steps == 0 {
+                    per_mean[q] = 0.0;
+                    per_max[q] = 0.0;
+                    per_min[q] = 0.0;
+                } else {
+                    let mut sum_val = 0.0f64;
+                    let mut mx = f32::NEG_INFINITY;
+                    let mut mn = f32::INFINITY;
+                    for t in 0..horizon {
+                        if eff_mask[t] == 0 {
+                            continue;
+                        }
+                        let x = nq_row[t];
+                        let v = if skip { x } else { x.clamp(-80.0, 80.0).sinh() };
+                        sum_val += v as f64;
+                        if x > mx { mx = x; }
+                        if x < mn { mn = x; }
+                    }
+                    let mean_v = (sum_val / (ns_f as f64)) as f32;
+                    per_mean[q] = if skip { mean_v } else { mean_v.asinh() };
+                    per_max[q] = mx;
+                    per_min[q] = mn;
+                }
+            }
+            buf.extend_from_slice(&loc.to_le_bytes());
+            buf.extend_from_slice(&scale.to_le_bytes());
+            buf.extend_from_slice(&num_steps.to_le_bytes());
+            buf.extend_from_slice(&[u8::from(skip), 0, 0, 0]);
+            buf.extend_from_slice(&eff_mask[..horizon]);
+            for _ in horizon..mask_padded {
+                buf.push(0);
+            }
+            for &v in &per_mean {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &per_max {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &per_min {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &s.v[..f * D] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
         let dst = &mut result_out[r * Q * horizon..(r + 1) * Q * horizon];
         let scale_v = f32x4_splat(scale);
         let loc_v = f32x4_splat(loc);

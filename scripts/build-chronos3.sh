@@ -40,3 +40,4 @@ build_target c3-mini        engine-c3-mini.wasm
 build_target c3-small-front engine-c3-small-front.wasm
 build_target c3-small-back  engine-c3-small-back.wasm
 build_target c3-small-1w    engine-c3-small-1w.wasm
+build_target c3-small-agg   engine-c3-small-agg.wasm

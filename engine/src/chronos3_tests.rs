@@ -481,7 +481,7 @@ fn ephyra_fp16_mat_bias_and_4out_canary_differential() {
     report.assert_passed();
 }
 
-#[cfg(feature = "c3-mini")]
+#[cfg(any(feature = "c3-mini", feature = "c3-small-agg"))]
 #[test]
 fn ephyra_q8_blk4_mat_canary_differential() {
     const IN: usize = 128;
@@ -920,6 +920,180 @@ fn ephyra_fwht64_orthogonal_and_matches_hadamard_matrix() {
                     acc += sign * (x[j] as f64);
                 }
                 check_close(y[i], (acc * 0.125) as f32, 2e-5, 2e-5, "fwht64_matrix")?;
+            }
+            Ok(())
+        },
+    );
+    report.assert_passed();
+}
+
+#[cfg(feature = "c3-small-agg")]
+#[test]
+fn ephyra_agg_q8_2u7_t8_and_f32_3tok_canary_differential() {
+    const IN: usize = 128;
+    const NG: usize = IN / 64;
+
+    let report = check(
+        &pbt_cfg(100, 0xC3_0020),
+        |g: &mut Source| {
+            let n = [1, 2, 3, 4, 5, 7, 8, 12, 16][g.int(0..=8)];
+            let nb = [1, 2, 3, 4][g.int(0..=3)];
+            let out_dim = nb * 4;
+            let x = gen_f32_vec(g, n * IN, -3.0, 3.0);
+            let w_scales: Vec<f32> = (0..(nb * NG * 4)).map(|_| gen_f32_range(g, 0.002, 0.05)).collect();
+            let w_q: Vec<i8> = (0..(nb * NG * 256)).map(|_| g.int(-127i8..=127i8)).collect();
+            (n, nb, out_dim, x, w_scales, w_q)
+        },
+        |(n, nb, out_dim, x, w_scales, w_q)| -> Result<(), String> {
+            let blk_bytes = NG * 264;
+            let mut w_blob = vec![0u8; nb * blk_bytes];
+            let mut sum_w = vec![0i16; nb * NG * 4];
+            for rb in 0..nb {
+                let blk = &mut w_blob[rb * blk_bytes..(rb + 1) * blk_bytes];
+                for g in 0..NG {
+                    for r4 in 0..4 {
+                        let s_idx = (rb * NG + g) * 4 + r4;
+                        let h = f32_to_f16(w_scales[s_idx]);
+                        blk[g * 8 + r4 * 2..g * 8 + r4 * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                        let q_src = (rb * NG + g) * 256 + r4 * 64;
+                        let q_dst = NG * 8 + g * 256 + r4 * 64;
+                        let mut acc_i32 = 0i32;
+                        for k in 0..64 {
+                            let qv = w_q[q_src + k];
+                            blk[q_dst + k] = qv as u8;
+                            acc_i32 += qv as i32;
+                        }
+                        sum_w[s_idx] = acc_i32 as i16;
+                    }
+                }
+            }
+
+            let w_guard = GuardedBuf::new_u8(&w_blob);
+            let sw_guard = GuardedBuf::new_i16(&sum_w);
+            let x_guard = GuardedBuf::new_f32(&x);
+            let mut y_guard = GuardedBuf::zeros_f32(n * out_dim);
+
+            let mut qt = QuantTile::new();
+            qt.prepare_u7(IN, x_guard.as_slice(), n);
+            small_agg::q8_blk4_2u7_t8_mat::<IN>(
+                w_guard.as_slice(),
+                0,
+                sw_guard.as_slice(),
+                0,
+                out_dim,
+                &qt,
+                n,
+                y_guard.as_mut_slice(),
+            );
+
+            w_guard.check_canaries("q8_2u7_t8.w")?;
+            sw_guard.check_canaries("q8_2u7_t8.sw")?;
+            x_guard.check_canaries("q8_2u7_t8.x")?;
+            y_guard.check_canaries("q8_2u7_t8.y")?;
+
+            for t in 0..n {
+                for rb in 0..nb {
+                    for r4 in 0..4 {
+                        let r = rb * 4 + r4;
+                        let mut acc = 0.0f64;
+                        for g in 0..NG {
+                            let s_idx = (rb * NG + g) * 4 + r4;
+                            let ws = f16_to_f32(f32_to_f16(w_scales[s_idx])) as f64;
+                            let q_src = (rb * NG + g) * 256 + r4 * 64;
+                            let mut gdot = 0.0f64;
+                            for k in 0..64 {
+                                gdot += (w_q[q_src + k] as f64) * (x[t * IN + g * 64 + k] as f64);
+                            }
+                            acc += gdot * ws;
+                        }
+                        check_close(y_guard.as_slice()[t * out_dim + r], acc as f32, 2e-2, 2e-3, "q8_2u7_t8")?;
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+    report.assert_passed();
+
+    let report2 = check(
+        &pbt_cfg(80, 0xC3_0021),
+        |g: &mut Source| {
+            let in_dim = [64, 128][g.int(0..=1)];
+            let out_dim = [5, 13, 103][g.int(0..=2)];
+            let add = g.bool_with(0.5);
+            let w_f32 = gen_f32_vec(g, out_dim * in_dim, -2.0, 2.0);
+            let bias = gen_f32_vec(g, out_dim, -1.0, 1.0);
+            let x = gen_f32_vec(g, 3 * in_dim, -2.0, 2.0);
+            let y_init = gen_f32_vec(g, 3 * out_dim, -1.0, 1.0);
+            (in_dim, out_dim, add, w_f32, bias, x, y_init)
+        },
+        |(in_dim, out_dim, add, w_f32, bias, x, y_init)| -> Result<(), String> {
+            let mut b_bytes = Vec::with_capacity(out_dim * 4);
+            for &b in &bias {
+                b_bytes.extend_from_slice(&b.to_le_bytes());
+            }
+            let w_guard = GuardedBuf::new_f32(&w_f32);
+            let b_guard = GuardedBuf::new_u8(&b_bytes);
+            let x_guard = GuardedBuf::new_f32(&x);
+            let mut y_guard = GuardedBuf::new_f32(&y_init);
+
+            small_agg::f32_mat_bias_3tok(
+                w_guard.as_slice(),
+                b_guard.as_slice(),
+                0,
+                in_dim,
+                out_dim,
+                x_guard.as_slice(),
+                y_guard.as_mut_slice(),
+                add,
+            );
+
+            w_guard.check_canaries("f32_3tok.w")?;
+            b_guard.check_canaries("f32_3tok.b")?;
+            x_guard.check_canaries("f32_3tok.x")?;
+            y_guard.check_canaries("f32_3tok.y")?;
+
+            for t in 0..3 {
+                for r in 0..out_dim {
+                    let mut acc = bias[r] as f64;
+                    for k in 0..in_dim {
+                        acc += (w_f32[r * in_dim + k] as f64) * (x[t * in_dim + k] as f64);
+                    }
+                    let want = if add { y_init[t * out_dim + r] + acc as f32 } else { acc as f32 };
+                    check_close(y_guard.as_slice()[t * out_dim + r], want, 2e-4, 2e-4, "f32_3tok")?;
+                }
+            }
+            Ok(())
+        },
+    );
+    report2.assert_passed();
+}
+
+#[cfg(feature = "c3-small-agg")]
+#[test]
+fn ephyra_agg_handoff_malformed_rejection() {
+    let mut s = small_agg::AggScratch::new();
+    let mut out = vec![0.0f32; MAX_TARGETS * 3 * Q];
+    let dummy_w = vec![0u8; 64]; // wrong weight len
+    assert!(!small_agg::run_agg_sidecar(&dummy_w, b"C3AGG001", &mut s, &mut out));
+
+    let report = check(
+        &pbt_cfg(60, 0xC3_0022),
+        |g: &mut Source| {
+            let len = g.int(0usize..=64usize);
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                *b = g.int(0u8..=255u8);
+            }
+            if len >= 8 && g.bool_with(0.5) {
+                buf[0..8].copy_from_slice(small_agg::AGG_HANDOFF_MAGIC);
+            }
+            buf
+        },
+        |buf| -> Result<(), String> {
+            // Any truncated/random buffer must be rejected cleanly without panicking.
+            if small_agg::run_agg_sidecar(&dummy_w, &buf, &mut s, &mut out) {
+                return Err("expected malformed agg handoff to be rejected".into());
             }
             Ok(())
         },
